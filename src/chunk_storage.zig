@@ -176,9 +176,9 @@ pub const CompressionAlgorithm = enum {
 
 /// Bitstream layout of a chunk, selected by `ChunkMeta.compression`.
 pub const PayloadFormat = enum {
-    /// Read only. Its writer kept 32 bits of the delta-of-delta and wrote
-    /// +64, +256 and +2048 with the code of the negative value, so a
-    /// chunk can hold wrong timestamps.
+    /// Read only. Its writer kept 32 bits of the delta-of-delta, so a
+    /// chunk can hold wrong timestamps. It wrote +64, +256 and +2048 with
+    /// the code of the negative value, which the decoder undoes.
     legacy,
     /// Represents every i64 timestamp and value.
     wide,
@@ -417,6 +417,70 @@ pub const GorillaEncoder = struct {
     }
 };
 
+/// Restore the timestamps of a `.legacy` chunk whose decoded `points`
+/// contradict its metadata. Returns false, with `points` unchanged, unless
+/// exactly one solution exists.
+///
+/// Only the 32-bit codes are inexact: each lost a multiple of 2^32. So in
+/// the run of points from one such code to the next, every delta is short
+/// by the same unknown multiple. `Store.insertMany` writes sorted chunks,
+/// hence every delta is at least 0, which gives each run a lower bound,
+/// and the last timestamp is `end_ts`, which fixes the sum over all runs.
+/// The solution is unique if the lower bounds already add up to that sum
+/// (all deltas below 2^32), or if there is only one run. Everything else,
+/// such as jittered timestamps more than 2^32 apart, stays unrepaired.
+pub fn repairLegacyTimestamps(
+    allocator: std.mem.Allocator,
+    payload: []const u8,
+    points: []store.Point,
+    start_ts: i64,
+    end_ts: i64,
+) !bool {
+    const lost: i128 = 1 << 32;
+    const Run = struct { start: usize, multiple: i128 };
+    if (points.len == 0 or points[0].ts != start_ts) return false;
+
+    var runs: std.ArrayListUnmanaged(Run) = .empty;
+    defer runs.deinit(allocator);
+    var decoder = GorillaDecoder.initFormat(payload, @intCast(points.len), .legacy);
+    for (0..points.len) |i| {
+        _ = try decoder.decodePoint();
+        if (decoder.wide_code) {
+            try runs.append(allocator, .{ .start = i, .multiple = 0 });
+        } else if (runs.items.len == 0 and i > 0 and points[i].ts < points[i - 1].ts) {
+            return false;
+        }
+    }
+    if (runs.items.len == 0) return false;
+
+    const missing = @as(i128, end_ts) - points[points.len - 1].ts;
+    if (@mod(missing, lost) != 0) return false;
+    var rest = @divExact(missing, lost);
+    for (runs.items, 0..) |*run, r| {
+        const end = if (r + 1 < runs.items.len) runs.items[r + 1].start else points.len;
+        var min_delta: i128 = std.math.maxInt(i128);
+        for (run.start..end) |i| min_delta = @min(min_delta, @as(i128, points[i].ts) - points[i - 1].ts);
+        run.multiple = -@divFloor(min_delta, lost);
+        rest -= run.multiple * @as(i128, end - run.start);
+    }
+    if (rest < 0) return false;
+    if (rest > 0) {
+        const len = points.len - runs.items[0].start;
+        if (runs.items.len > 1 or @mod(rest, @as(i128, len)) != 0) return false;
+        runs.items[0].multiple += @divExact(rest, @as(i128, len));
+    }
+
+    // Sorted from start_ts to end_ts now, so every sum fits an i64.
+    var shift: i128 = 0;
+    var r: usize = 0;
+    for (points[runs.items[0].start..], runs.items[0].start..) |*p, i| {
+        if (r + 1 < runs.items.len and runs.items[r + 1].start == i) r += 1;
+        shift += runs.items[r].multiple * lost;
+        p.ts = @intCast(p.ts + shift);
+    }
+    return true;
+}
+
 /// Gorilla decompression context -- reverses GorillaEncoder.
 pub const GorillaDecoder = struct {
     data: []const u8,
@@ -430,6 +494,8 @@ pub const GorillaDecoder = struct {
     point_count: usize,
     num_points: u32,
     format: PayloadFormat,
+    /// The last point's timestamp came from a 32-bit code.
+    wide_code: bool = false,
 
     /// Decoder for what `GorillaEncoder` writes (`PayloadFormat.wide`).
     pub fn init(data: []const u8, num_points: u32) GorillaDecoder {
@@ -481,6 +547,15 @@ pub const GorillaDecoder = struct {
         return @bitCast(value);
     }
 
+    /// Value of a 7-, 9- or 12-bit code. The legacy writer used each
+    /// lowest pattern (-64, -256, -2048) for the positive bound only; the
+    /// negative one always went to the next larger code.
+    fn shortCode(self: *const GorillaDecoder, raw: u64, bits: u8) i64 {
+        const value = signExtend(raw, bits);
+        const lowest = @as(i64, -1) << @intCast(bits - 1);
+        return if (self.format == .legacy and value == lowest) -lowest else value;
+    }
+
     /// Decode the next point from the compressed bitstream.
     pub fn decodePoint(self: *GorillaDecoder) !store.Point {
         if (self.point_count >= self.num_points) return error.EndOfStream;
@@ -499,6 +574,7 @@ pub const GorillaDecoder = struct {
 
         // Decode timestamp delta-of-delta.
         var delta_of_delta: i64 = 0;
+        self.wide_code = false;
         const first_bit = try self.readBit();
         if (first_bit == 0) {
             delta_of_delta = 0;
@@ -507,19 +583,19 @@ pub const GorillaDecoder = struct {
             if (second_bit == 0) {
                 // Prefix 10: 7-bit value.
                 const raw = try self.readBits(7);
-                delta_of_delta = signExtend(raw, 7);
+                delta_of_delta = self.shortCode(raw, 7);
             } else {
                 const third_bit = try self.readBit();
                 if (third_bit == 0) {
                     // Prefix 110: 9-bit value.
                     const raw = try self.readBits(9);
-                    delta_of_delta = signExtend(raw, 9);
+                    delta_of_delta = self.shortCode(raw, 9);
                 } else {
                     const fourth_bit = try self.readBit();
                     if (fourth_bit == 0) {
                         // Prefix 1110: 12-bit value.
                         const raw = try self.readBits(12);
-                        delta_of_delta = signExtend(raw, 12);
+                        delta_of_delta = self.shortCode(raw, 12);
                     } else if (self.format == .wide and try self.readBit() == 1) {
                         // Prefix 11111: 64-bit value.
                         delta_of_delta = @bitCast(try self.readBits(64));
@@ -527,6 +603,7 @@ pub const GorillaDecoder = struct {
                         // Prefix 11110 (legacy: 1111): 32-bit value.
                         const raw = try self.readBits(32);
                         delta_of_delta = signExtend(raw, 32);
+                        self.wide_code = true;
                     }
                 }
             }
@@ -682,9 +759,11 @@ pub const ChunkStorage = struct {
         self.allocator.free(self.data_dir);
     }
 
-    /// Write a batch of points to chunks.
+    /// Write a batch of points to chunks. Fails with `error.ChunkTooLarge`
+    /// for a chunk that `init` would refuse to load.
     pub fn writePoints(self: *ChunkStorage, series_id: u64, points: []const store.Point) !void {
         if (points.len == 0) return;
+        if (points.len > MAX_CHUNK_POINTS) return error.ChunkTooLarge;
 
         var encoder = try GorillaEncoder.init(self.allocator);
         defer encoder.deinit();
@@ -695,6 +774,7 @@ pub const ChunkStorage = struct {
 
         const compressed = try encoder.getCompressedData(self.allocator);
         defer self.allocator.free(compressed);
+        if (compressed.len > MAX_CHUNK_BYTES) return error.ChunkTooLarge;
 
         const meta = ChunkMeta{
             .series_id = series_id,
@@ -730,7 +810,8 @@ pub const ChunkStorage = struct {
     ///
     /// Fails with `error.LegacyTimestampMismatch` when the first or last
     /// timestamp decoded from a chunk of the legacy format differs from
-    /// the chunk metadata: the version that wrote it lost timestamp bits.
+    /// the chunk metadata: the version that wrote it lost timestamp bits,
+    /// and `repairLegacyTimestamps` cannot restore them.
     /// Losses that leave both ends right are not detected.
     pub fn queryRange(
         self: *ChunkStorage,
@@ -763,7 +844,9 @@ pub const ChunkStorage = struct {
             defer allocator.free(points);
 
             if (points.len > 0 and (points[0].ts != chunk.start_ts or points[points.len - 1].ts != chunk.end_ts)) {
-                return if (format == .legacy) error.LegacyTimestampMismatch else error.CorruptChunk;
+                if (format == .wide) return error.CorruptChunk;
+                if (!try repairLegacyTimestamps(allocator, compressed, points, chunk.start_ts, chunk.end_ts))
+                    return error.LegacyTimestampMismatch;
             }
 
             for (points) |point| {
