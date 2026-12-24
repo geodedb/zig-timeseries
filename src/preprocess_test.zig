@@ -23,6 +23,32 @@ test "resample: regular grid" {
     try expectApprox(result.values[4], 4.0, 1e-10);
 }
 
+test "resample: non-finite input and oversized grids are errors" {
+    const allocator = std.testing.allocator;
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const values = [_]f64{ 0, 1 };
+
+    try std.testing.expectError(error.InvalidInput, preprocess.resample(allocator, &.{ 0, nan }, &values, 1.0));
+    try std.testing.expectError(error.InvalidInput, preprocess.resample(allocator, &.{ nan, 1 }, &values, 1.0));
+    try std.testing.expectError(error.InvalidInput, preprocess.resample(allocator, &.{ 0, inf }, &values, 1.0));
+    try std.testing.expectError(error.InvalidInput, preprocess.resample(allocator, &.{ 0, 1 }, &values, nan));
+    try std.testing.expectError(error.AllocationTooLarge, preprocess.resample(allocator, &.{ 0, 1e300 }, &values, 1e-300));
+    try std.testing.expectError(error.AllocationTooLarge, preprocess.resample(allocator, &.{ 0, 1e19 }, &values, 1.0));
+}
+
+test "resample: allocation failures do not leak" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator, times: []const f64) !void {
+            const result = try preprocess.resample(allocator, times, &.{ 0, 1, 2 }, 1.0);
+            allocator.free(result.times);
+            allocator.free(result.values);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{@as([]const f64, &.{ 0, 1, 2 })});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{@as([]const f64, &.{ 5, 5, 5 })});
+}
+
 test "z-normalize: mean=0, stddev=1" {
     var values = [_]f64{ 1, 2, 3, 4, 5 };
     preprocess.zNormalize(&values);

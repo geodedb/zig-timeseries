@@ -6,10 +6,14 @@
 const std = @import("std");
 const math = std.math;
 const Allocator = std.mem.Allocator;
+const TsError = @import("types.zig").TsError;
 
 /// Resample a series to a regular grid with the given interval (in seconds).
 /// Uses linear interpolation between existing points.
 /// Caller owns returned slices.
+///
+/// Returns `error.InvalidInput` when the interval or the time span is not
+/// finite, and `error.AllocationTooLarge` when the grid cannot fit in memory.
 pub fn resample(
     allocator: Allocator,
     times: []const f64,
@@ -23,16 +27,21 @@ pub fn resample(
     const start = times[0];
     const end = times[times.len - 1];
     const span = end - start;
+    if (!math.isFinite(span) or !math.isFinite(interval)) return TsError.InvalidInput;
     if (span <= 0) {
         var out_t = try allocator.alloc(f64, 1);
+        errdefer allocator.free(out_t);
         var out_v = try allocator.alloc(f64, 1);
         out_t[0] = start;
         out_v[0] = values[0];
         return .{ .times = out_t, .values = out_v };
     }
 
-    const count: usize = @as(usize, @intFromFloat(@floor(span / interval))) + 1;
+    const steps = @floor(span / interval);
+    if (steps >= @as(f64, @floatFromInt(math.maxInt(usize) / @sizeOf(f64)))) return TsError.AllocationTooLarge;
+    const count: usize = @as(usize, @intFromFloat(steps)) + 1;
     var out_t = try allocator.alloc(f64, count);
+    errdefer allocator.free(out_t);
     var out_v = try allocator.alloc(f64, count);
 
     var src_idx: usize = 0;
