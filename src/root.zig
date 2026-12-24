@@ -109,6 +109,7 @@ test {
     _ = @import("features_test.zig");
     _ = @import("pelt_test.zig");
     _ = @import("preprocess_test.zig");
+    _ = @import("timestamp_format_test.zig");
     _ = @import("invariants_test.zig");
     _ = @import("abi_test.zig");
     _ = @import("types_test.zig");
