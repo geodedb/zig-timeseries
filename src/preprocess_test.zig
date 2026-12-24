@@ -37,6 +37,12 @@ test "resample: non-finite input and oversized grids are errors" {
     try std.testing.expectError(error.AllocationTooLarge, preprocess.resample(allocator, &.{ 0, 1e19 }, &values, 1.0));
 }
 
+test "resample: fewer values than times is an error" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidInput, preprocess.resample(allocator, &.{ 0, 1, 2 }, &.{ 0, 1 }, 1.0));
+    try std.testing.expectError(error.InvalidInput, preprocess.resample(allocator, &.{ 0, 1 }, &.{}, 1.0));
+}
+
 test "resample: allocation failures do not leak" {
     const Case = struct {
         fn run(allocator: std.mem.Allocator, times: []const f64) !void {

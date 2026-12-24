@@ -12,15 +12,16 @@ const TsError = @import("types.zig").TsError;
 /// Uses linear interpolation between existing points.
 /// Caller owns returned slices.
 ///
-/// Returns `error.InvalidInput` when the interval or the time span is not
-/// finite, and `error.AllocationTooLarge` when the grid cannot fit in memory.
+/// Returns `error.InvalidInput` when there are fewer values than times or
+/// the interval or the time span is not finite, and `error.AllocationTooLarge` when the grid cannot fit in memory.
 pub fn resample(
     allocator: Allocator,
     times: []const f64,
     values: []const f64,
     interval: f64,
 ) !struct { times: []f64, values: []f64 } {
-    if (times.len == 0 or values.len == 0 or interval <= 0) {
+    if (values.len < times.len) return TsError.InvalidInput;
+    if (times.len == 0 or interval <= 0) {
         return .{ .times = &.{}, .values = &.{} };
     }
 
