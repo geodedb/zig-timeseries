@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The DTW functions return `InvalidInput` for non-finite values, for a band below the difference of the lengths and when no finite distance exists. Bands and descriptor lengths may take any size (SONNY-8466).
+
 ## [0.1.22] - 2026-12-21
 
 ### Changed
