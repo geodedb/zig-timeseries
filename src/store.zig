@@ -327,7 +327,22 @@ pub const Store = struct {
         last_pt: ?Point,
     };
 
-    /// Sample time-series by interval with aggregation.
+    /// Number of buckets of `width` from `start` up to `end`, which lies
+    /// behind it.
+    fn bucketCount(comptime T: type, start: i64, end: i64, width: i64) error{TooManyBuckets}!usize {
+        const count = @divTrunc(@as(i128, end) - start + width - 1, width);
+        if (count > @min(MAX_BUCKETS, MAX_BUCKET_ALLOC_BYTES / @sizeOf(T))) return error.TooManyBuckets;
+        return @intCast(count);
+    }
+
+    /// In range, because every bucket starts before the end of the query.
+    fn bucketStart(start: i64, i: usize, width: i64) i64 {
+        return @intCast(start + @as(i128, @intCast(i)) * width);
+    }
+
+    /// Sample time-series by interval with aggregation. Returns
+    /// `error.TooManyBuckets` for more buckets than fit into 64 MiB, and
+    /// `error.Overflow` for a sum that is not an i64.
     pub fn sampleBy(
         self: *Store,
         key: SeriesKey,
@@ -355,32 +370,16 @@ pub const Store = struct {
             observability.endTimeseriesSpan(__obs_span, true, 0);
             return &.{};
         };
-        const span = std.math.sub(i64, end_ts, start_ts) catch {
-            observability.endTimeseriesSpan(__obs_span, true, 0);
-            return &.{};
-        };
-        const span_u: u64 = @intCast(span);
-        const interval_u: u64 = @intCast(interval_ms);
-        const n_buckets_u: u64 = @divTrunc(span_u + interval_u - 1, interval_u);
-        if (n_buckets_u > MAX_BUCKETS) {
-            observability.endTimeseriesSpan(__obs_span, true, 0);
-            return &.{};
-        }
-        const max_sample_buckets_for_bytes: u64 = MAX_BUCKET_ALLOC_BYTES / @sizeOf(SampleBucket);
-        if (n_buckets_u > max_sample_buckets_for_bytes) {
-            observability.endTimeseriesSpan(__obs_span, true, 0);
-            return &.{};
-        }
-        const n_buckets: usize = @intCast(n_buckets_u);
+        const n_buckets = try bucketCount(SampleBucket, start_ts, end_ts, interval_ms);
 
         var buckets = try allocator.alloc(SampleBucket, n_buckets);
         defer allocator.free(buckets);
 
         for (0..n_buckets) |i| {
-            const s_ts = start_ts + @as(i64, @intCast(i)) * interval_ms;
+            const s_ts = bucketStart(start_ts, i, interval_ms);
             buckets[i] = .{
                 .start_ts = s_ts,
-                .end_ts = s_ts + interval_ms,
+                .end_ts = s_ts +| interval_ms,
                 .cnt = 0,
                 .sum_val = 0,
                 .min_val = null,
@@ -392,10 +391,7 @@ pub const Store = struct {
 
         for (sp.points.items) |p| {
             if (p.ts < start_ts or p.ts >= end_ts) continue;
-            const idx_i64 = @divTrunc(p.ts - start_ts, interval_ms);
-            if (idx_i64 < 0) continue;
-            const idx: usize = @intCast(idx_i64);
-            if (idx >= n_buckets) continue;
+            const idx: usize = @intCast(@divTrunc(@as(i128, p.ts) - start_ts, interval_ms));
 
             buckets[idx].cnt += 1;
             buckets[idx].sum_val += @as(i128, p.value);
@@ -412,12 +408,13 @@ pub const Store = struct {
             buckets[idx].last_pt = p;
         }
 
-        var out = try allocator.alloc(SampleRow, n_buckets);
+        const out = try allocator.alloc(SampleRow, n_buckets);
+        errdefer allocator.free(out);
         for (0..n_buckets) |i| {
             const b = buckets[i];
             const value: ?i64 = switch (aggregation) {
                 .avg => if (b.cnt == 0) null else @intCast(@divTrunc(b.sum_val, @as(i128, b.cnt))),
-                .sum => if (b.cnt == 0) null else @intCast(b.sum_val),
+                .sum => if (b.cnt == 0) null else std.math.cast(i64, b.sum_val) orelse return error.Overflow,
                 .min => b.min_val,
                 .max => b.max_val,
                 .count => b.cnt,
@@ -431,7 +428,7 @@ pub const Store = struct {
         return out;
     }
 
-    /// Time-bucket averaging.
+    /// Time-bucket averaging. Returns `error.TooManyBuckets` as `sampleBy`.
     pub fn timeBucketAvg(
         self: *Store,
         key: SeriesKey,
@@ -455,36 +452,17 @@ pub const Store = struct {
             observability.endTimeseriesSpan(__obs_span, true, 0);
             return &.{};
         };
-        const span = std.math.sub(i64, t1, t0) catch {
-            observability.endTimeseriesSpan(__obs_span, true, 0);
-            return &.{};
-        };
-        const span_u: u64 = @intCast(span);
-        const bucket_seconds_u: u64 = @intCast(bucket_seconds);
-        const n_buckets_u: u64 = @divTrunc(span_u + bucket_seconds_u - 1, bucket_seconds_u);
-        if (n_buckets_u > MAX_BUCKETS) {
-            observability.endTimeseriesSpan(__obs_span, true, 0);
-            return &.{};
-        }
-        const max_time_buckets_for_bytes: u64 = MAX_BUCKET_ALLOC_BYTES / @sizeOf(Bucket);
-        if (n_buckets_u > max_time_buckets_for_bytes) {
-            observability.endTimeseriesSpan(__obs_span, true, 0);
-            return &.{};
-        }
-        const n_buckets: usize = @intCast(n_buckets_u);
+        const n_buckets = try bucketCount(Bucket, t0, t1, bucket_seconds);
         var buckets = try allocator.alloc(Bucket, n_buckets);
         defer allocator.free(buckets);
 
         for (0..n_buckets) |i| {
-            const s_ts = t0 + @as(i64, @intCast(i)) * bucket_seconds;
-            buckets[i] = .{ .start_ts = s_ts, .end_ts = s_ts + bucket_seconds, .count = 0, .sum = 0 };
+            const s_ts = bucketStart(t0, i, bucket_seconds);
+            buckets[i] = .{ .start_ts = s_ts, .end_ts = s_ts +| bucket_seconds, .count = 0, .sum = 0 };
         }
         for (sp.points.items) |p| {
             if (p.ts < t0 or p.ts >= t1) continue;
-            const idx_i64 = @divTrunc(p.ts - t0, bucket_seconds);
-            if (idx_i64 < 0) continue;
-            const idx: usize = @intCast(idx_i64);
-            if (idx >= n_buckets) continue;
+            const idx: usize = @intCast(@divTrunc(@as(i128, p.ts) - t0, bucket_seconds));
             buckets[idx].count += 1;
             buckets[idx].sum += @as(i128, p.value);
         }
@@ -875,16 +853,14 @@ test "store: sampleBy overflow-safe span (F7)" {
     const key = SeriesKey{ .device_id = 1, .metric = "overflow" };
     try st.insertMany(key, &.{.{ .ts = 0, .value = 10 }});
 
-    const result = try st.sampleBy(
+    try std.testing.expectError(error.TooManyBuckets, st.sampleBy(
         key,
         1,
         std.math.minInt(i64),
         std.math.maxInt(i64),
         .avg,
         allocator,
-    );
-    defer allocator.free(result);
-    try std.testing.expect(result.len == 0);
+    ));
 }
 
 test "store: timeBucketAvg overflow-safe span (F7)" {
@@ -894,15 +870,13 @@ test "store: timeBucketAvg overflow-safe span (F7)" {
     const key = SeriesKey{ .device_id = 1, .metric = "overflow" };
     try st.insertMany(key, &.{.{ .ts = 0, .value = 10 }});
 
-    const result = try st.timeBucketAvg(
+    try std.testing.expectError(error.TooManyBuckets, st.timeBucketAvg(
         key,
         1,
         std.math.minInt(i64),
         std.math.maxInt(i64),
         allocator,
-    );
-    defer allocator.free(result);
-    try std.testing.expect(result.len == 0);
+    ));
 }
 
 // ============================================================================
@@ -920,9 +894,7 @@ test "store: sampleBy bucket byte-cap rejects request exceeding MAX_BUCKET_ALLOC
     // interval_ms=1 over a 20,000,000ms window requests 20,000,000 buckets
     // — well under MAX_BUCKETS (67,108,864) but the per-bucket struct size
     // pushes the total allocation well past the 64MiB byte budget.
-    const result = try st.sampleBy(key, 1, 0, 20_000_000, .avg, allocator);
-    defer allocator.free(result);
-    try std.testing.expectEqual(@as(usize, 0), result.len);
+    try std.testing.expectError(error.TooManyBuckets, st.sampleBy(key, 1, 0, 20_000_000, .avg, allocator));
 }
 
 test "store: sampleBy bucket byte-cap allows a request just under the budget" {
@@ -946,9 +918,7 @@ test "store: timeBucketAvg bucket byte-cap rejects request exceeding MAX_BUCKET_
 
     // bucket_seconds=1 over a 5,000,000-unit window requests 5,000,000
     // buckets — well under MAX_BUCKETS but past the 64MiB byte budget.
-    const result = try st.timeBucketAvg(key, 1, 0, 5_000_000, allocator);
-    defer allocator.free(result);
-    try std.testing.expectEqual(@as(usize, 0), result.len);
+    try std.testing.expectError(error.TooManyBuckets, st.timeBucketAvg(key, 1, 0, 5_000_000, allocator));
 }
 
 test "store: timeBucketAvg bucket byte-cap allows a request just under the budget" {
@@ -961,6 +931,39 @@ test "store: timeBucketAvg bucket byte-cap allows a request just under the budge
     const result = try st.timeBucketAvg(key, 1, 0, 100_000, allocator);
     defer allocator.free(result);
     try std.testing.expectEqual(@as(usize, 100_000), result.len);
+}
+
+test "store: buckets at the ends of the range" {
+    const min = std.math.minInt(i64);
+    const max = std.math.maxInt(i64);
+    const key = SeriesKey{ .device_id = 1, .metric = "ends" };
+    var st = Store.init(std.testing.allocator);
+    defer st.deinit();
+    try st.insertMany(key, &.{ .{ .ts = min, .value = max }, .{ .ts = 1, .value = max }, .{ .ts = max - 1, .value = max } });
+    {
+        const rows = try st.sampleBy(key, max, 1, 2, .sum, std.testing.allocator);
+        defer std.testing.allocator.free(rows);
+        try std.testing.expectEqualSlices(SampleRow, &.{.{ .ts = 1, .value = max }}, rows);
+    }
+    {
+        const rows = try st.sampleBy(key, max, min, max, .count, std.testing.allocator);
+        defer std.testing.allocator.free(rows);
+        try std.testing.expectEqualSlices(SampleRow, &.{ .{ .ts = min, .value = 1 }, .{ .ts = -1, .value = 1 }, .{ .ts = max - 1, .value = 1 } }, rows);
+    }
+    {
+        const rows = try st.timeBucketAvg(key, max, min, max, std.testing.allocator);
+        defer std.testing.allocator.free(rows);
+        try std.testing.expectEqual(3, rows.len);
+        try std.testing.expectEqual(max, rows[1].avg.?);
+    }
+    {
+        const rows = try st.timeBucketAvg(key, max, 1, 2, std.testing.allocator);
+        defer std.testing.allocator.free(rows);
+        try std.testing.expectEqual(1, rows.len);
+    }
+    try std.testing.expectError(error.Overflow, st.sampleBy(key, max, 0, max, .sum, std.testing.allocator));
+    try std.testing.expectError(error.TooManyBuckets, st.sampleBy(key, 1, min, max, .avg, std.testing.allocator));
+    try std.testing.expectError(error.TooManyBuckets, st.timeBucketAvg(key, 1, min, max, std.testing.allocator));
 }
 
 test "store: valueAt and lastValue" {
