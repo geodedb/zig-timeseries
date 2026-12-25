@@ -117,4 +117,5 @@ test {
     _ = @import("spectral_test.zig");
     _ = @import("anomaly_test.zig");
     _ = @import("parallel_test.zig");
+    _ = @import("limits_test.zig");
 }

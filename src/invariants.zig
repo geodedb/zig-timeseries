@@ -60,11 +60,13 @@ pub fn computeInvariants(
         result.area = values[0];
     }
 
-    // 10-bin histogram over value range.
+    // 10-bin histogram over value range. A value without a place in a finite
+    // range is in no bin.
     const range = result.max - result.min;
     if (range > 1e-10) {
         for (values) |v| {
             const frac = (v - result.min) / range;
+            if (!math.isFinite(frac)) continue;
             const bin: usize = @min(9, @as(usize, @intFromFloat(frac * 10.0)));
             result.histogram[bin] += 1.0;
         }

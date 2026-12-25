@@ -105,7 +105,8 @@ pub const TsError = error{
     InvalidInput,
     /// The requested allocation would exceed the safety cap.
     AllocationTooLarge,
-    /// Series exceeds maximum allowed length (CPU DoS protection).
+    /// Series exceeds the maximum length, or the computation the maximum
+    /// number of steps (CPU DoS protection).
     SeriesTooLong,
     /// Standard out-of-memory from the allocator.
     OutOfMemory,

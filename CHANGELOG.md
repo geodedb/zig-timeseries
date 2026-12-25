@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Store.loadFromDisk` and `ChunkStorage.queryRange` return an error for files or chunks that cannot be read, and `UnknownSeries` for chunks without a series key after loading all others. `insertMany` returns `SeriesIdCollision` for two series with one id (SONNY-8466).
 - `runRetention` removes expired chunks from the files and expired points from memory (SONNY-8466).
 - `ChunkStorage.writePoints` accepts points in any order. Sizes in the metadata are checked before memory is allocated (SONNY-8466).
+- Shape DTW, soft DTW, `mpDist` and `parallelMpDistAbJoin` return `SeriesTooLong` when the computation would take more than a fixed number of steps, and PELT for more than 100,000 values (SONNY-8466).
+- `crossCorrelate` and `sbd` give the same result at every scale of the values, and return `InvalidInput` for non-finite ones and an error for long series when there is no memory for the FFT (SONNY-8466).
+- `lbKeogh` with a band of 0 is a lower bound also for series of different lengths. `baselineCorrect`, `computeInvariants`, `stft`, `pelt` and the batch functions accept every size and value of their parameters, and `baselineCorrectAlloc` returns `OutOfMemory` (SONNY-8466).
+
+### Added
+
+- `dtw.constrainedDTWDistance`, the distance of `constrainedDTW` without the path, for the memory of two rows (SONNY-8466).
 
 ## [0.1.22] - 2026-12-21
 

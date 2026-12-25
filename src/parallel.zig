@@ -112,6 +112,11 @@ pub const BatchOptions = struct {
     chunk_size: usize = 0,
     /// Thread-pool lane for submissions.
     lane: tp.TaskLane = .default,
+
+    /// Size of the chunks for `len` candidates, not above `len`.
+    fn chunkSize(self: BatchOptions, len: usize) usize {
+        return @min(if (self.chunk_size == 0) default_chunk_size else self.chunk_size, len);
+    }
 };
 
 /// Per-pair result for batch calls that may fail per-pair.
@@ -154,7 +159,7 @@ pub fn parallelBatchDTW(
         return ok_count;
     }
 
-    const chunk_size = if (batch_options.chunk_size == 0) default_chunk_size else batch_options.chunk_size;
+    const chunk_size = batch_options.chunkSize(candidates.len);
     const p = pool.?;
     const n_chunks = (candidates.len + chunk_size - 1) / chunk_size;
 
@@ -166,7 +171,7 @@ pub fn parallelBatchDTW(
     var i: usize = 0;
     var ci: usize = 0;
     while (i < candidates.len) : (ci += 1) {
-        const end = @min(i + chunk_size, candidates.len);
+        const end = i + @min(chunk_size, candidates.len - i);
         ctxs[ci] = .{
             .allocator = allocator,
             .query = query,
@@ -272,7 +277,7 @@ pub fn parallelBatchLbKeogh(
         return;
     }
 
-    const chunk_size = if (batch_options.chunk_size == 0) default_chunk_size else batch_options.chunk_size;
+    const chunk_size = batch_options.chunkSize(candidates.len);
     const p = pool.?;
     const n_chunks = (candidates.len + chunk_size - 1) / chunk_size;
 
@@ -284,7 +289,7 @@ pub fn parallelBatchLbKeogh(
     var i: usize = 0;
     var ci: usize = 0;
     while (i < candidates.len) : (ci += 1) {
-        const end = @min(i + chunk_size, candidates.len);
+        const end = i + @min(chunk_size, candidates.len - i);
         ctxs[ci] = .{
             .query = query,
             .candidates = candidates[i..end],
@@ -357,7 +362,7 @@ pub fn parallelBatchDistances(
         return ok_count;
     }
 
-    const chunk_size = if (batch_options.chunk_size == 0) default_chunk_size else batch_options.chunk_size;
+    const chunk_size = batch_options.chunkSize(candidates.len);
     const p = pool.?;
     const n_chunks = (candidates.len + chunk_size - 1) / chunk_size;
 
@@ -369,7 +374,7 @@ pub fn parallelBatchDistances(
     var i: usize = 0;
     var ci: usize = 0;
     while (i < candidates.len) : (ci += 1) {
-        const end = @min(i + chunk_size, candidates.len);
+        const end = i + @min(chunk_size, candidates.len - i);
         ctxs[ci] = .{
             .allocator = allocator,
             .query = query,
@@ -471,7 +476,7 @@ pub fn parallelBatchCrossCorrelate(
         return ok_count;
     }
 
-    const chunk_size = if (batch_options.chunk_size == 0) default_chunk_size else batch_options.chunk_size;
+    const chunk_size = batch_options.chunkSize(candidates.len);
     const p = pool.?;
     const n_chunks = (candidates.len + chunk_size - 1) / chunk_size;
 
@@ -483,7 +488,7 @@ pub fn parallelBatchCrossCorrelate(
     var i: usize = 0;
     var ci: usize = 0;
     while (i < candidates.len) : (ci += 1) {
-        const end = @min(i + chunk_size, candidates.len);
+        const end = i + @min(chunk_size, candidates.len - i);
         ctxs[ci] = .{
             .allocator = allocator,
             .query = query,
@@ -557,7 +562,7 @@ pub fn parallelMpDistAbJoin(
     const m = b.len;
     if (n == 0 or m == 0 or window_len == 0) return TsError.InvalidInput;
     if (window_len > n or window_len > m) return TsError.InvalidInput;
-    if (n > matrix_profile_mod.MAX_SERIES_LEN or m > matrix_profile_mod.MAX_SERIES_LEN) return TsError.SeriesTooLong;
+    try matrix_profile_mod.checkJoinSize(n, m, window_len);
 
     const w = window_len;
     const plen_a = n - w + 1;
@@ -592,7 +597,7 @@ pub fn parallelMpDistAbJoin(
             );
         }
     } else {
-        const chunk_size = if (batch_options.chunk_size == 0) default_chunk_size else batch_options.chunk_size;
+        const chunk_size = batch_options.chunkSize(plen_a);
         const p = pool.?;
         const n_chunks = (plen_a + chunk_size - 1) / chunk_size;
 
@@ -604,7 +609,7 @@ pub fn parallelMpDistAbJoin(
         var i: usize = 0;
         var ci: usize = 0;
         while (i < plen_a) : (ci += 1) {
-            const end = @min(i + chunk_size, plen_a);
+            const end = i + @min(chunk_size, plen_a - i);
             ctxs[ci] = .{
                 .a = a,
                 .b = b,

@@ -56,7 +56,7 @@ pub fn resample(
         }
 
         if (src_idx + 1 >= times.len) {
-            out_v[i] = values[values.len - 1];
+            out_v[i] = values[times.len - 1];
         } else {
             const t0 = times[src_idx];
             const t1 = times[src_idx + 1];
@@ -98,17 +98,27 @@ pub fn zNormalize(values: []f64) void {
 /// Subtract a moving-average baseline from the series in-place.
 /// NOTE: Modifies `values` in-place; the original data is overwritten.
 /// `window_pct` is the fraction of the series length used as window size.
+/// The window has at least one neighbor on each side, also when `window_pct`
+/// is negative or not a number.
 /// Uses a prefix sum for O(n) computation instead of O(n*w).
+///
+/// Leaves `values` unchanged when there is no memory for that. Use
+/// `baselineCorrectAlloc` to be told.
 pub fn baselineCorrect(allocator: std.mem.Allocator, values: []f64, window_pct: f64) void {
+    subtractBaseline(allocator, values, window_pct) catch {};
+}
+
+fn subtractBaseline(allocator: std.mem.Allocator, values: []f64, window_pct: f64) !void {
     if (values.len == 0) return;
 
     const n = values.len;
     const nf: f64 = @floatFromInt(n);
-    const half_win: usize = @max(1, @as(usize, @intFromFloat(nf * window_pct / 2.0)));
+    const half = nf * window_pct / 2.0;
+    const half_win: usize = if (half >= nf) n else if (half >= 1) @intFromFloat(half) else 1;
 
     // Prefix sum array: prefix_sum[i] = sum of values[0..i].
     // prefix_sum has n+1 elements where prefix_sum[0] = 0.
-    const prefix_sum = allocator.alloc(f64, n + 1) catch return;
+    const prefix_sum = try allocator.alloc(f64, n + 1);
     defer allocator.free(prefix_sum);
 
     prefix_sum[0] = 0;
@@ -119,7 +129,7 @@ pub fn baselineCorrect(allocator: std.mem.Allocator, values: []f64, window_pct: 
     // Compute baselines using prefix sums, then subtract.
     // baseline[i] = (prefix_sum[hi] - prefix_sum[lo]) / (hi - lo)
     // where lo = max(0, i - half_win), hi = min(n, i + half_win + 1).
-    const baseline = allocator.alloc(f64, n) catch return;
+    const baseline = try allocator.alloc(f64, n);
     defer allocator.free(baseline);
 
     for (0..n) |i| {
@@ -142,7 +152,8 @@ pub fn zNormalizeAlloc(allocator: Allocator, values: []const f64) ![]f64 {
 /// Baseline correct, returning a NEW allocated slice. Caller must free.
 pub fn baselineCorrectAlloc(allocator: Allocator, values: []const f64, window_pct: f64) ![]f64 {
     const result = try allocator.dupe(f64, values);
-    baselineCorrect(allocator, result, window_pct);
+    errdefer allocator.free(result);
+    try subtractBaseline(allocator, result, window_pct);
     return result;
 }
 
@@ -157,6 +168,7 @@ pub fn markGaps(
     if (times.len < 2) return &.{};
 
     var gaps: std.ArrayList([2]usize) = .empty;
+    errdefer gaps.deinit(allocator);
 
     var gap_start: ?usize = null;
     for (0..times.len - 1) |i| {

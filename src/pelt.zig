@@ -15,10 +15,16 @@ const math = std.math;
 const types = @import("types.zig");
 const TsError = types.TsError;
 
+/// Maximum series length. Without a change point to prune at, the time grows
+/// with the square of the length.
+pub const MAX_SERIES_LEN: usize = 100_000;
+
 /// PELT change-point detection.
 ///
 /// Detects change points in `values` using a Gaussian cost model
 /// with the given `penalty` and `min_size` constraint.
+///
+/// Returns `error.SeriesTooLong` for a series above `MAX_SERIES_LEN`.
 ///
 /// Returns an owned slice of change-point indices. The caller must
 /// free the slice via `allocator.free(result)`.
@@ -35,9 +41,10 @@ pub fn pelt(
         return allocator.alloc(usize, 0);
     }
 
-    if (n < ms * 2) {
+    if (n / 2 < ms) {
         return allocator.alloc(usize, 0);
     }
+    if (n > MAX_SERIES_LEN) return TsError.SeriesTooLong;
 
     // Cumulative sum and sum-of-squares for O(1) segment cost.
     const cum_sum = try allocator.alloc(f64, n + 1);

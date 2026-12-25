@@ -27,6 +27,10 @@ const MAX_ALLOC_F64: usize = 256 * 1024 * 1024 / @sizeOf(f64);
 /// Maximum number of i32 elements allowed in a single allocation (256 MB cap).
 const MAX_ALLOC_I32: usize = 256 * 1024 * 1024 / @sizeOf(i32);
 
+/// Maximum number of products for which brute-force cross-correlation takes
+/// the place of an FFT without memory.
+const MAX_BRUTE_FORCE_STEPS: usize = 1 << 26;
+
 /// Threshold below which brute-force cross-correlation is faster than FFT.
 const FFT_THRESHOLD: usize = 64;
 
@@ -133,7 +137,7 @@ fn crossCorrelateBruteForce(
 }
 
 /// FFT-based cross-correlation for large inputs. O(n log n) instead of O(n^2).
-/// Returns null on allocation failure. Uses the caller-supplied `allocator`
+/// Uses the caller-supplied `allocator`
 /// for its 4 scratch FFT buffers instead of a hardcoded global allocator.
 fn crossCorrelateFFT(
     allocator: std.mem.Allocator,
@@ -143,21 +147,21 @@ fn crossCorrelateFFT(
     b: []const f64,
     mean_b: f64,
     norm_b: f64,
-) ?CorrelationResult {
+) TsError!CorrelationResult {
     const n = a.len;
     const m = b.len;
     const conv_len = n + m - 1;
     const fft_size = nextPowerOf2(conv_len);
 
-    if (fft_size > MAX_ALLOC_F64) return null;
+    if (fft_size > MAX_ALLOC_F64) return TsError.AllocationTooLarge;
 
-    const ar = allocator.alloc(f64, fft_size) catch return null;
+    const ar = try allocator.alloc(f64, fft_size);
     defer allocator.free(ar);
-    const ai = allocator.alloc(f64, fft_size) catch return null;
+    const ai = try allocator.alloc(f64, fft_size);
     defer allocator.free(ai);
-    const br = allocator.alloc(f64, fft_size) catch return null;
+    const br = try allocator.alloc(f64, fft_size);
     defer allocator.free(br);
-    const bi = allocator.alloc(f64, fft_size) catch return null;
+    const bi = try allocator.alloc(f64, fft_size);
     defer allocator.free(bi);
 
     for (0..fft_size) |i| {
@@ -205,11 +209,36 @@ fn crossCorrelateFFT(
     return .{ .lag = best_lag, .correlation = best_corr };
 }
 
+/// Squares of values in this range neither overflow nor vanish.
+fn inRange(largest: f64) bool {
+    return largest == 0 or (largest >= 1e-140 and largest <= 1e140);
+}
+
+fn largestMagnitude(values: []const f64) TsError!f64 {
+    var largest: f64 = 0;
+    for (values) |v| {
+        if (!math.isFinite(v)) return TsError.InvalidInput;
+        largest = @max(largest, @abs(v));
+    }
+    return largest;
+}
+
+/// A copy of `values` divided by `divisor`.
+fn scaled(allocator: std.mem.Allocator, values: []const f64, divisor: f64) TsError![]f64 {
+    const result = try allocator.alloc(f64, values.len);
+    for (result, values) |*r, v| r.* = v / divisor;
+    return result;
+}
+
 /// Normalized cross-correlation returning optimal lag and correlation.
 /// Uses FFT-based O(n log n) algorithm for large inputs and brute-force
 /// O(n^2) for small inputs (n,m < 64) where FFT overhead is not worthwhile.
-/// `allocator` is used only for the FFT path's scratch buffers; the
-/// brute-force path performs no allocation.
+/// `allocator` is used for the FFT path's scratch buffers, and for copies of
+/// series with values beyond 1e140 or all below 1e-140.
+///
+/// Returns `error.InvalidInput` for empty or non-finite series, and
+/// `error.OutOfMemory` or `error.AllocationTooLarge` when the FFT does not
+/// fit in memory and brute force would take too long.
 pub fn crossCorrelate(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -218,6 +247,17 @@ pub fn crossCorrelate(
     if (a.len == 0 or b.len == 0) return TsError.InvalidInput;
     const n = a.len;
     const m = b.len;
+
+    // The result does not depend on the scale.
+    const largest_a = try largestMagnitude(a);
+    const largest_b = try largestMagnitude(b);
+    if (!inRange(largest_a) or !inRange(largest_b)) {
+        const scaled_a = try scaled(allocator, a, if (largest_a == 0) 1 else largest_a);
+        defer allocator.free(scaled_a);
+        const scaled_b = try scaled(allocator, b, if (largest_b == 0) 1 else largest_b);
+        defer allocator.free(scaled_b);
+        return crossCorrelate(allocator, scaled_a, scaled_b);
+    }
 
     // Compute means and norms.
     var mean_a: f64 = 0;
@@ -255,12 +295,12 @@ pub fn crossCorrelate(
     }
 
     // Use FFT-based O(n log n) cross-correlation for larger inputs.
-    // Falls back to brute-force if allocation fails.
-    if (crossCorrelateFFT(allocator, a, mean_a, norm_a, b, mean_b, norm_b)) |result| {
-        return result;
-    }
-
-    return crossCorrelateBruteForce(a, mean_a, norm_a, b, mean_b, norm_b);
+    // Falls back to brute-force if allocation fails and that is quick enough.
+    return crossCorrelateFFT(allocator, a, mean_a, norm_a, b, mean_b, norm_b) catch |err| {
+        const steps = math.mul(usize, n, m) catch return err;
+        if (steps > MAX_BRUTE_FORCE_STEPS) return err;
+        return crossCorrelateBruteForce(a, mean_a, norm_a, b, mean_b, norm_b);
+    };
 }
 
 /// Shape-based distance (1 - max NCC), range [0, 2].

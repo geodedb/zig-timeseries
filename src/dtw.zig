@@ -23,6 +23,20 @@ const TsError = types.TsError;
 /// Maximum number of f64 elements allowed in a single allocation (256 MB cap).
 const MAX_ALLOC_ELEMENTS: usize = 256 * 1024 * 1024 / @sizeOf(f64);
 
+/// Maximum number of squared differences in one call (some seconds).
+const MAX_STEPS: usize = 1 << 32;
+
+/// Maximum number of cells of a soft DTW, each with up to three exponentials
+/// and a logarithm.
+const MAX_SOFT_CELLS: usize = 1 << 30;
+
+/// Fail with `error.SeriesTooLong` if `rows * cols * steps` exceeds `limit`.
+fn checkSteps(rows: usize, cols: usize, steps: usize, limit: usize) TsError!void {
+    const cells = math.mul(usize, rows, cols) catch return TsError.SeriesTooLong;
+    const total = math.mul(usize, cells, steps) catch return TsError.SeriesTooLong;
+    if (total > limit) return TsError.SeriesTooLong;
+}
+
 fn allFinite(values: []const f64) bool {
     for (values) |v| if (!math.isFinite(v)) return false;
     return true;
@@ -143,6 +157,51 @@ pub fn constrainedDTW(
     };
 }
 
+/// The distance of `constrainedDTW` without the path, for the memory of two
+/// rows instead of a matrix. Follows the same rules, and returns
+/// `error.SeriesTooLong` for more than 2^32 cells within the band.
+pub fn constrainedDTWDistance(
+    allocator: std.mem.Allocator,
+    a: []const f64,
+    b: []const f64,
+    band: usize,
+) (TsError || error{OutOfMemory})!f64 {
+    const n = a.len;
+    const m = b.len;
+    if (n == 0 or m == 0) return TsError.InvalidInput;
+    if (!allFinite(a) or !allFinite(b)) return TsError.InvalidInput;
+
+    const w: usize = if (band == 0) @max(n, m) else band;
+    if (@max(n, m) - @min(n, m) > w) return TsError.InvalidInput;
+    try checkSteps(n, @min(m, w *| 2 +| 1), 1, MAX_STEPS);
+
+    var prev = try allocator.alloc(f64, m);
+    defer allocator.free(prev);
+    var curr = try allocator.alloc(f64, m);
+    defer allocator.free(curr);
+    // The band moves to the right: a cell read before it is written lies
+    // behind the end of the band in every row so far.
+    @memset(prev, math.inf(f64));
+    @memset(curr, math.inf(f64));
+
+    for (0..n) |i| {
+        const lo = i -| w;
+        for (lo..@min(m, i +| w +| 1)) |j| {
+            const d = a[i] - b[j];
+            var min_prev: f64 = math.inf(f64);
+            if (i > 0 and j > 0) min_prev = prev[j - 1];
+            if (i > 0) min_prev = @min(min_prev, prev[j]);
+            if (j > lo) min_prev = @min(min_prev, curr[j - 1]);
+            if (i == 0 and j == 0) min_prev = 0;
+            curr[j] = d * d + min_prev;
+        }
+        std.mem.swap([]f64, &prev, &curr);
+    }
+
+    const cost = prev[m - 1];
+    return if (math.isFinite(cost)) @sqrt(cost) else TsError.InvalidInput;
+}
+
 /// Derivative DTW: computes DTW on first-difference representation.
 ///
 /// Requires both input slices to have length >= 2. The band applies to the
@@ -260,7 +319,8 @@ fn descriptorCost(a: []const f64, b: []const f64, i: usize, j: usize, len: usize
 /// Shape DTW: DTW using local shape descriptors of specified length.
 ///
 /// Descriptors reaching past an end of a series repeat its end value.
-/// Follows the rules of `constrainedDTW`.
+/// Follows the rules of `constrainedDTW`. Returns `error.SeriesTooLong` when
+/// the cells within the band times the descriptor length exceed 2^32.
 pub fn shapeDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -278,6 +338,7 @@ pub fn shapeDTW(
 
     const size = std.math.mul(usize, n, m) catch return TsError.AllocationTooLarge;
     if (size > MAX_ALLOC_ELEMENTS) return TsError.AllocationTooLarge;
+    try checkSteps(n, @min(m, w *| 2 +| 1), @min(descriptor_len, n +| m), MAX_STEPS);
     const cost_flat = try allocator.alloc(f64, size);
     defer allocator.free(cost_flat);
 
@@ -315,7 +376,8 @@ pub fn shapeDTW(
 /// the previous row is needed and no backtracking is performed.
 ///
 /// A `gamma` that is not above 0 selects 1. Returns `error.InvalidInput` for
-/// empty or non-finite series and when the distance is not finite.
+/// empty or non-finite series and when the distance is not finite, and
+/// `error.SeriesTooLong` when the lengths multiply to more than 2^30.
 pub fn softDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -327,6 +389,7 @@ pub fn softDTW(
     if (n == 0 or m == 0) return TsError.InvalidInput;
     if (!allFinite(a) or !allFinite(b)) return TsError.InvalidInput;
 
+    try checkSteps(n, m, 1, MAX_SOFT_CELLS);
     const g = if (gamma > 0) gamma else 1.0;
 
     // 2-row rolling buffer: prev_row holds row i-1, curr_row holds row i.
@@ -401,6 +464,7 @@ pub fn softDTW(
 /// Uses precomputed upper/lower envelopes via monotonic deques for O(n) time.
 ///
 /// This function takes bounded slices and a band width. Returns 0 for empty input.
+/// `band` of 0 means no constraint, as in `constrainedDTW`.
 pub fn lbKeogh(
     a: []const f64,
     b: []const f64,
@@ -411,7 +475,7 @@ pub fn lbKeogh(
     const n = a.len;
     const m = b.len;
     const len = @min(n, m);
-    const w: usize = if (band == 0) len else band;
+    const w: usize = if (band == 0) @max(n, m) else band;
 
     // Precompute upper and lower envelopes for series b using monotonic deques.
     var upper_deque_buf: [8192]usize = undefined;

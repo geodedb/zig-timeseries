@@ -63,32 +63,15 @@ pub fn stft(
     if (values.len == 0 or window_size == 0 or hop_size == 0) return TsError.InvalidInput;
     if (window_size > values.len) return TsError.InvalidInput;
 
-    // Count number of windows.
-    var num_windows: usize = 0;
-    {
-        var start: usize = 0;
-        while (start + window_size <= values.len) : (start += hop_size) {
-            num_windows += 1;
-        }
-    }
-    if (num_windows == 0) return TsError.InvalidInput;
+    const num_windows = (values.len - window_size) / hop_size + 1;
 
     const result = try allocator.alloc([]f64, num_windows);
-    errdefer {
-        for (0..num_windows) |i| {
-            if (i < result.len) {
-                // Only free slices that were successfully allocated.
-                // On error, we may have partially filled the array.
-                allocator.free(result[i]);
-            }
-        }
-        allocator.free(result);
-    }
+    errdefer allocator.free(result);
+    var filled: usize = 0;
+    errdefer for (result[0..filled]) |spectrum| allocator.free(spectrum);
 
-    var start: usize = 0;
-    for (0..num_windows) |w| {
-        result[w] = try fftMagnitude(allocator, values[start .. start + window_size]);
-        start += hop_size;
+    while (filled < num_windows) : (filled += 1) {
+        result[filled] = try fftMagnitude(allocator, values[filled * hop_size ..][0..window_size]);
     }
 
     return result;

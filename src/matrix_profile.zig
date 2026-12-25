@@ -25,6 +25,17 @@ const TsError = types.TsError;
 /// Maximum series length for matrix profile operations to prevent CPU DoS.
 pub const MAX_SERIES_LEN: usize = 100_000;
 
+/// Maximum number of products in one `mpDist` (about a minute).
+const MAX_JOIN_STEPS: usize = 1 << 36;
+
+/// Fail with `error.SeriesTooLong` if comparing every subsequence of `a`
+/// with every one of `b` takes too long. The window fits into both.
+pub fn checkJoinSize(a_len: usize, b_len: usize, window_len: usize) TsError!void {
+    if (a_len > MAX_SERIES_LEN or b_len > MAX_SERIES_LEN) return TsError.SeriesTooLong;
+    const steps = @as(u128, a_len - window_len + 1) * (b_len - window_len + 1) * window_len;
+    if (steps > MAX_JOIN_STEPS) return TsError.SeriesTooLong;
+}
+
 /// Threshold below which a standard deviation is treated as zero (constant subsequence).
 const STD_EPS: f64 = 1e-10;
 
@@ -276,6 +287,8 @@ pub fn mpDistAbJoinRow(
 
 /// MP-based distance between two series using the AB-join matrix profile.
 /// Returns the k-th smallest value in the AB-join profile where k = floor(plen * 0.05).
+/// Returns `error.SeriesTooLong` for a series above `MAX_SERIES_LEN` and for
+/// more than 2^36 products.
 pub fn mpDist(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -286,7 +299,7 @@ pub fn mpDist(
     const m = b.len;
     if (n == 0 or m == 0 or window_len == 0) return TsError.InvalidInput;
     if (window_len > n or window_len > m) return TsError.InvalidInput;
-    if (n > MAX_SERIES_LEN or m > MAX_SERIES_LEN) return TsError.SeriesTooLong;
+    try checkJoinSize(n, m, window_len);
 
     const w = window_len;
     const plen_a = n - w + 1;
