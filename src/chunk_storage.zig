@@ -155,6 +155,16 @@ fn openDataDirNoFollow(io: std.Io, data_dir: []const u8) !std.Io.Dir {
     return current;
 }
 
+/// Make the names of files created or renamed in `dir` durable.
+pub fn syncDir(io: std.Io, dir: std.Io.Dir) !void {
+    if (@import("builtin").os.tag == .windows) return;
+    // The handle in `dir` may be one that cannot be synced (O_PATH).
+    const opened = try dir.openDir(io, ".", .{ .iterate = true });
+    defer opened.close(io);
+    const file: std.Io.File = .{ .handle = opened.handle, .flags = .{ .nonblocking = false } };
+    try file.sync(io);
+}
+
 /// Gorilla-inspired compression for time-series data.
 pub const ChunkConfig = struct {
     max_points_per_chunk: usize = 4096,
@@ -195,6 +205,8 @@ const MAX_CHUNK_BYTES: u32 = 1 << 30; // 1 GiB compressed/uncompressed ceiling
 /// Compressed chunk metadata.
 pub const ChunkMeta = struct {
     series_id: u64,
+    /// The lowest and the highest timestamp. In a chunk of the legacy
+    /// format these are those of the first and the last point.
     start_ts: i64,
     end_ts: i64,
     num_points: u32,
@@ -496,6 +508,8 @@ pub const GorillaDecoder = struct {
     format: PayloadFormat,
     /// The last point's timestamp came from a 32-bit code.
     wide_code: bool = false,
+    /// That of any point so far did.
+    any_wide_code: bool = false,
 
     /// Decoder for what `GorillaEncoder` writes (`PayloadFormat.wide`).
     pub fn init(data: []const u8, num_points: u32) GorillaDecoder {
@@ -604,6 +618,7 @@ pub const GorillaDecoder = struct {
                         const raw = try self.readBits(32);
                         delta_of_delta = signExtend(raw, 32);
                         self.wide_code = true;
+                        self.any_wide_code = true;
                     }
                 }
             }
@@ -653,6 +668,10 @@ pub const GorillaDecoder = struct {
     pub fn decodeAll(self: *GorillaDecoder, allocator: std.mem.Allocator) ![]store.Point {
         var points: std.ArrayList(store.Point) = .empty;
         errdefer points.deinit(allocator);
+        // The first point takes 128 bits, and every other one at least two.
+        // Checked before the number is used as a size.
+        const bits = self.total_bits;
+        if (self.num_points > 0 and (bits < 128 or self.num_points - 1 > (bits - 128) / 2)) return error.CorruptChunk;
         try points.ensureTotalCapacity(allocator, self.num_points);
 
         while (self.point_count < self.num_points) {
@@ -669,13 +688,13 @@ pub const ChunkStorage = struct {
     allocator: std.mem.Allocator,
     config: ChunkConfig,
     chunks: std.ArrayList(ChunkMeta),
-    index: std.AutoHashMap(u64, std.ArrayList(usize)),
+    index: Index,
     data_file: ?std.Io.File,
     data_offset: u64,
-    /// Held open across the storage's lifetime so appendChunkMeta doesn't
+    /// Held open across the storage's lifetime so writeBatches doesn't
     /// have to open/write/close chunk_meta.dat on every writePoints call.
     meta_file: ?std.Io.File,
-    /// Running append offset into chunk_meta.dat (avoids an fstat/seek per append).
+    /// End of the last whole record in chunk_meta.dat.
     meta_offset: u64,
     data_dir: []const u8,
     /// Symlink-safe handle on `data_dir` itself, resolved component-by-
@@ -715,7 +734,7 @@ pub const ChunkStorage = struct {
                 .allocator = allocator,
                 .config = config,
                 .chunks = .empty,
-                .index = std.AutoHashMap(u64, std.ArrayList(usize)).init(allocator),
+                .index = Index.init(allocator),
                 .data_file = null,
                 .data_offset = 0,
                 .meta_file = null,
@@ -729,11 +748,12 @@ pub const ChunkStorage = struct {
         self.data_file = try openOrCreateNoFollow(io, self.dir, "chunks.dat");
 
         // Determine current file length so new writes append after existing data.
-        self.data_offset = (self.data_file.?).length(io) catch 0;
+        self.data_offset = try (self.data_file.?).length(io);
 
         self.meta_file = try openOrCreateNoFollow(io, self.dir, "chunk_meta.dat");
 
-        self.meta_offset = (self.meta_file.?).length(io) catch 0;
+        // The names of the two files, before anything relies on them.
+        try syncDir(io, self.dir);
 
         // Load persisted chunk metadata if available.
         try self.loadChunkMeta();
@@ -742,12 +762,7 @@ pub const ChunkStorage = struct {
     }
 
     pub fn deinit(self: *ChunkStorage) void {
-        var it = self.index.valueIterator();
-        while (it.next()) |vp| {
-            var list = vp.*;
-            list.deinit(self.allocator);
-        }
-        self.index.deinit();
+        self.freeIndex(&self.index);
         self.chunks.deinit(self.allocator);
         if (self.data_file) |file| {
             file.close(gio());
@@ -759,60 +774,119 @@ pub const ChunkStorage = struct {
         self.allocator.free(self.data_dir);
     }
 
-    /// Write a batch of points to chunks. Fails with `error.ChunkTooLarge`
-    /// for a chunk that `init` would refuse to load.
+    /// Points to write to one chunk.
+    pub const Batch = struct { series_id: u64, points: []const store.Point };
+
+    /// Write a batch of points to a chunk, in any order. Fails with
+    /// `error.ChunkTooLarge` for a chunk that `init` would refuse to load.
+    /// See `writeBatches`.
     pub fn writePoints(self: *ChunkStorage, series_id: u64, points: []const store.Point) !void {
-        if (points.len == 0) return;
+        try self.writeBatches(&.{.{ .series_id = series_id, .points = points }});
+    }
+
+    /// Write a chunk for each batch. They are durable when this returns.
+    /// After an error none of them is there, except that the files may name
+    /// them if that could not be undone either.
+    pub fn writeBatches(self: *ChunkStorage, batches: []const Batch) !void {
+        const data_file = self.data_file orelse return error.StorageClosed;
+        const meta_file = self.meta_file orelse return error.StorageClosed;
+
+        var metas: std.ArrayList(ChunkMeta) = .empty;
+        defer metas.deinit(self.allocator);
+        try metas.ensureTotalCapacity(self.allocator, batches.len);
+        try self.chunks.ensureUnusedCapacity(self.allocator, batches.len);
+
+        for (batches) |batch| {
+            if (batch.points.len == 0) continue;
+            metas.appendAssumeCapacity(try self.writeChunk(data_file, batch));
+        }
+        if (metas.items.len == 0) return;
+
+        const records = try self.allocator.alloc([chunk_meta_size]u8, metas.items.len);
+        defer self.allocator.free(records);
+        for (records, metas.items) |*record, meta| serializeChunkMeta(record, meta);
+
+        const first = self.chunks.items.len;
+        self.chunks.appendSliceAssumeCapacity(metas.items);
+        errdefer self.dropChunksFrom(first);
+        for (metas.items, first..) |meta, idx| try self.indexChunk(&self.index, meta.series_id, idx);
+
+        // The data first: a record never names bytes that may be lost.
+        try data_file.sync(gio());
+        errdefer meta_file.setLength(gio(), self.meta_offset) catch {};
+        const bytes = std.mem.sliceAsBytes(records);
+        try meta_file.writePositionalAll(gio(), bytes, self.meta_offset);
+        try meta_file.sync(gio());
+        self.meta_offset += bytes.len;
+    }
+
+    /// Append the payload of one chunk to the data file. If the chunk does
+    /// not come into being, the bytes stay there unused.
+    fn writeChunk(self: *ChunkStorage, data_file: std.Io.File, batch: Batch) !ChunkMeta {
+        const points = batch.points;
         if (points.len > MAX_CHUNK_POINTS) return error.ChunkTooLarge;
 
         var encoder = try GorillaEncoder.init(self.allocator);
         defer encoder.deinit();
-
+        var start_ts = points[0].ts;
+        var end_ts = points[0].ts;
         for (points) |point| {
             try encoder.encodePoint(point);
+            start_ts = @min(start_ts, point.ts);
+            end_ts = @max(end_ts, point.ts);
         }
 
         const compressed = try encoder.getCompressedData(self.allocator);
         defer self.allocator.free(compressed);
         if (compressed.len > MAX_CHUNK_BYTES) return error.ChunkTooLarge;
 
-        const meta = ChunkMeta{
-            .series_id = series_id,
-            .start_ts = points[0].ts,
-            .end_ts = points[points.len - 1].ts,
+        const offset = self.data_offset;
+        try data_file.writePositionalAll(gio(), compressed, offset);
+        self.data_offset += compressed.len;
+        return .{
+            .series_id = batch.series_id,
+            .start_ts = start_ts,
+            .end_ts = end_ts,
             .num_points = @intCast(points.len),
             .compressed_size = @intCast(compressed.len),
             .uncompressed_size = @intCast(points.len * @sizeOf(store.Point)),
             .compression = .gorilla_wide,
-            .page_offset = self.data_offset,
+            .page_offset = offset,
         };
+    }
 
-        if (self.data_file) |file| {
-            try file.writePositionalAll(gio(), compressed, self.data_offset);
-            self.data_offset += compressed.len;
+    const Index = std.AutoHashMap(u64, std.ArrayList(usize));
+
+    fn indexChunk(self: *ChunkStorage, index: *Index, series_id: u64, idx: usize) !void {
+        const gop = try index.getOrPut(series_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.allocator, idx);
+    }
+
+    fn freeIndex(self: *ChunkStorage, index: *Index) void {
+        var it = index.valueIterator();
+        while (it.next()) |list| list.deinit(self.allocator);
+        index.deinit();
+    }
+
+    /// Forget the chunks from number `first` on.
+    fn dropChunksFrom(self: *ChunkStorage, first: usize) void {
+        self.chunks.shrinkRetainingCapacity(first);
+        var it = self.index.valueIterator();
+        while (it.next()) |list| {
+            while (list.items.len > 0 and list.items[list.items.len - 1] >= first) _ = list.pop();
         }
-
-        const chunk_idx = self.chunks.items.len;
-        try self.chunks.append(self.allocator, meta);
-
-        // Update the series index.
-        const gop = try self.index.getOrPut(series_id);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .empty;
-        }
-        try gop.value_ptr.append(self.allocator, chunk_idx);
-
-        // Persist chunk metadata to disk.
-        try self.appendChunkMeta(meta);
     }
 
     /// Query chunks for a time range.
     ///
     /// Fails with `error.LegacyTimestampMismatch` when the first or last
     /// timestamp decoded from a chunk of the legacy format differs from
-    /// the chunk metadata: the version that wrote it lost timestamp bits,
+    /// the chunk metadata, or when they are out of order after a code that
+    /// can lose bits: the version that wrote it lost timestamp bits,
     /// and `repairLegacyTimestamps` cannot restore them.
-    /// Losses that leave both ends right are not detected.
+    /// Losses that leave the order and both ends right are not detected.
+    /// Any chunk that cannot be read is an error as well.
     pub fn queryRange(
         self: *ChunkStorage,
         series_id: u64,
@@ -829,25 +903,8 @@ pub const ChunkStorage = struct {
             const chunk = self.chunks.items[idx];
             if (chunk.end_ts < start_ts or chunk.start_ts > end_ts) continue;
 
-            // Read compressed data from file.
-            const file = self.data_file orelse continue;
-            const compressed = try allocator.alloc(u8, chunk.compressed_size);
-            defer allocator.free(compressed);
-
-            const bytes_read = file.readPositionalAll(gio(), compressed, chunk.page_offset) catch continue;
-            if (bytes_read != chunk.compressed_size) continue;
-
-            // Decompress and filter to requested range.
-            const format: PayloadFormat = if (chunk.compression == .gorilla_wide) .wide else .legacy;
-            var decoder = GorillaDecoder.initFormat(compressed, chunk.num_points, format);
-            const points = try decoder.decodeAll(allocator);
+            const points = try self.readChunk(chunk, allocator);
             defer allocator.free(points);
-
-            if (points.len > 0 and (points[0].ts != chunk.start_ts or points[points.len - 1].ts != chunk.end_ts)) {
-                if (format == .wide) return error.CorruptChunk;
-                if (!try repairLegacyTimestamps(allocator, compressed, points, chunk.start_ts, chunk.end_ts))
-                    return error.LegacyTimestampMismatch;
-            }
 
             for (points) |point| {
                 if (point.ts >= start_ts and point.ts <= end_ts) {
@@ -859,36 +916,97 @@ pub const ChunkStorage = struct {
         return try results.toOwnedSlice(allocator);
     }
 
-    /// Run retention policy to prune old chunks.
+    /// Read and decode one chunk.
+    pub fn readChunk(self: *ChunkStorage, chunk: ChunkMeta, allocator: std.mem.Allocator) ![]store.Point {
+        const file = self.data_file orelse return error.StorageClosed;
+        if (chunk.page_offset > self.data_offset or chunk.compressed_size > self.data_offset - chunk.page_offset)
+            return error.CorruptChunk;
+        const compressed = try allocator.alloc(u8, chunk.compressed_size);
+        defer allocator.free(compressed);
+        if (try file.readPositionalAll(gio(), compressed, chunk.page_offset) != compressed.len) return error.CorruptChunk;
+
+        const format: PayloadFormat = if (chunk.compression == .gorilla_wide) .wide else .legacy;
+        var decoder = GorillaDecoder.initFormat(compressed, chunk.num_points, format);
+        const points = try decoder.decodeAll(allocator);
+        errdefer allocator.free(points);
+        if (points.len == 0) return points;
+
+        var lowest = points[0].ts;
+        var highest = points[0].ts;
+        var sorted = true;
+        for (points[1..], points[0 .. points.len - 1]) |point, before| {
+            lowest = @min(lowest, point.ts);
+            highest = @max(highest, point.ts);
+            if (point.ts < before.ts) sorted = false;
+        }
+        if (format == .wide) {
+            if (lowest != chunk.start_ts or highest != chunk.end_ts) return error.CorruptChunk;
+        } else if (points[0].ts != chunk.start_ts or points[points.len - 1].ts != chunk.end_ts or
+            (!sorted and decoder.any_wide_code))
+        {
+            if (!try repairLegacyTimestamps(allocator, compressed, points, chunk.start_ts, chunk.end_ts))
+                return error.LegacyTimestampMismatch;
+        }
+        return points;
+    }
+
+    /// Remove the chunks whose points are all older than `retention_days`,
+    /// from the files too. The space in chunks.dat is not reclaimed.
+    ///
+    /// The legacy chunks of a series only go together: each of them can
+    /// repeat points of the ones before, and `Store.loadFromDisk` needs
+    /// those to tell.
     pub fn runRetention(self: *ChunkStorage, current_time: i64) !void {
         const retention_ms = @as(i64, self.config.retention_days) * 24 * 60 * 60 * 1000;
-        const cutoff_time = current_time - retention_ms;
+        const cutoff_time = current_time -| retention_ms;
+
+        // Series with a legacy chunk that has not expired.
+        var kept_legacy = std.AutoHashMap(u64, void).init(self.allocator);
+        defer kept_legacy.deinit();
+        for (self.chunks.items) |chunk| {
+            if (chunk.compression != .gorilla_wide and chunk.end_ts >= cutoff_time) try kept_legacy.put(chunk.series_id, {});
+        }
 
         var new_chunks: std.ArrayList(ChunkMeta) = .empty;
-
-        // Clear index.
-        var it = self.index.valueIterator();
-        while (it.next()) |vp| {
-            var list = vp.*;
-            list.deinit(self.allocator);
-        }
-        self.index.clearAndFree();
-
-        // Rebuild with non-expired chunks.
+        defer new_chunks.deinit(self.allocator);
+        var new_index = Index.init(self.allocator);
+        defer self.freeIndex(&new_index);
         for (self.chunks.items) |chunk| {
-            if (chunk.end_ts >= cutoff_time) {
-                try new_chunks.append(self.allocator, chunk);
-
-                const gop = try self.index.getOrPut(chunk.series_id);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = .empty;
-                }
-                try gop.value_ptr.append(self.allocator, new_chunks.items.len - 1);
-            }
+            const kept = chunk.end_ts >= cutoff_time or
+                (chunk.compression != .gorilla_wide and kept_legacy.contains(chunk.series_id));
+            if (!kept) continue;
+            try new_chunks.append(self.allocator, chunk);
+            try self.indexChunk(&new_index, chunk.series_id, new_chunks.items.len - 1);
         }
+        if (new_chunks.items.len == self.chunks.items.len) return;
 
-        self.chunks.deinit(self.allocator);
-        self.chunks = new_chunks;
+        try self.replaceChunkMeta(new_chunks.items);
+        std.mem.swap(std.ArrayList(ChunkMeta), &self.chunks, &new_chunks);
+        std.mem.swap(Index, &self.index, &new_index);
+        // Until this has worked the chunks can come back after a power loss.
+        try syncDir(gio(), self.dir);
+    }
+
+    /// Put a chunk_meta.dat with exactly `chunks` in place of the old one.
+    fn replaceChunkMeta(self: *ChunkStorage, chunks: []const ChunkMeta) !void {
+        const io = gio();
+        const name = "chunk_meta.dat.tmp";
+        const records = try self.allocator.alloc([chunk_meta_size]u8, chunks.len);
+        defer self.allocator.free(records);
+        for (records, chunks) |*record, chunk| serializeChunkMeta(record, chunk);
+        const bytes = std.mem.sliceAsBytes(records);
+
+        self.dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+        const file = try self.dir.createFile(io, name, .{ .read = true, .exclusive = true, .permissions = securePermissions() });
+        errdefer file.close(io);
+        errdefer self.dir.deleteFile(io, name) catch {};
+        try file.writePositionalAll(io, bytes, 0);
+        try file.sync(io);
+        try self.dir.rename(name, self.dir, "chunk_meta.dat", io);
+
+        if (self.meta_file) |old| old.close(io);
+        self.meta_file = file;
+        self.meta_offset = bytes.len;
     }
 
     /// Get compression ratio statistics.
@@ -933,39 +1051,30 @@ pub const ChunkStorage = struct {
     /// ChunkMeta is fixed-size when serialized: 8+8+8+4+4+4+4+8 = 48 bytes.
     const chunk_meta_size: usize = 48;
 
-    /// Append a single ChunkMeta record to the chunk_meta.dat file, via the
-    /// handle held open for the lifetime of this ChunkStorage.
-    fn appendChunkMeta(self: *ChunkStorage, meta: ChunkMeta) !void {
-        const file = self.meta_file orelse return;
-
-        var buf: [chunk_meta_size]u8 = undefined;
-        serializeChunkMeta(&buf, meta);
-        try file.writePositionalAll(gio(), &buf, self.meta_offset);
-        self.meta_offset += chunk_meta_size;
-    }
-
     /// Load all ChunkMeta records from chunk_meta.dat and rebuild the
     /// in-memory index, using the handle held open for this ChunkStorage.
+    /// Leaves `meta_offset` behind the last whole record.
     fn loadChunkMeta(self: *ChunkStorage) !void {
         const file = self.meta_file orelse return;
 
-        var read_off: u64 = 0;
-        while (true) {
+        const length = try file.length(gio());
+        var pos: u64 = 0;
+        while (length - pos >= chunk_meta_size) {
             var buf: [chunk_meta_size]u8 = undefined;
-            const n = file.readPositionalAll(gio(), &buf, read_off) catch break;
-            if (n < chunk_meta_size) break;
-            read_off += n;
+            if (try file.readPositionalAll(gio(), &buf, pos) < chunk_meta_size) return error.CorruptMeta;
+            pos += chunk_meta_size;
+            // Room that a write got but did not fill before a power loss.
+            if (std.mem.allEqual(u8, &buf, 0)) continue;
 
             const meta = try deserializeChunkMeta(&buf);
             const chunk_idx = self.chunks.items.len;
             try self.chunks.append(self.allocator, meta);
-
-            const gop = try self.index.getOrPut(meta.series_id);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .empty;
-            }
-            try gop.value_ptr.append(self.allocator, chunk_idx);
+            try self.indexChunk(&self.index, meta.series_id, chunk_idx);
+            self.meta_offset = pos;
         }
+        // What is left belongs to a write that did not complete. Cut it off:
+        // the next record may be the shorter one.
+        if (length > self.meta_offset) try file.setLength(gio(), self.meta_offset);
     }
 
     fn serializeChunkMeta(buf: *[chunk_meta_size]u8, m: ChunkMeta) void {

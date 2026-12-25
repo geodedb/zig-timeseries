@@ -91,7 +91,7 @@ fn expectCodecRoundTrip(points: []const Point) !void {
 }
 
 /// A chunk_meta.dat record for a chunk at offset 0.
-fn metaRecord(start_ts: i64, end_ts: i64, num_points: u32, size: u32, tag: u32) [48]u8 {
+pub fn metaRecord(start_ts: i64, end_ts: i64, num_points: u32, size: u32, tag: u32) [48]u8 {
     var buf: [48]u8 = @splat(0);
     std.mem.writeInt(u64, buf[0..8], 1, .little);
     std.mem.writeInt(i64, buf[8..16], start_ts, .little);
@@ -178,7 +178,7 @@ fn legacyCode(dod: i64) LegacyCode {
 
 /// Payload as the encoder up to v0.1.22 wrote it. That encoder never left
 /// its initial value envelope, so every changed value takes 64 bits.
-fn legacyPayload(points: []const Point) ![]u8 {
+pub fn legacyPayload(points: []const Point) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(testing.allocator);
     var used: usize = 0;

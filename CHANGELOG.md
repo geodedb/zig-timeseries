@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `preprocess.resample` returns an error for non-finite input, for fewer values than times, and for grids that cannot fit in memory (SONNY-8466).
 - The DTW functions return `InvalidInput` for non-finite values, for a band below the difference of the lengths and when no finite distance exists. Bands and descriptor lengths may take any size (SONNY-8466).
 - `Store.sampleBy` and `timeBucketAvg` return `TooManyBuckets` instead of no rows when the buckets do not fit into 64 MiB, and `sampleBy` returns `Overflow` for a sum outside of an i64. Buckets may reach the ends of the timestamp range (SONNY-8466).
+- `Store` writes each point to the files once. `loadFromDisk` writes nothing, and takes points that earlier versions wrote repeatedly once; points with equal timestamps stay separate (SONNY-8466).
+- `Store.sync` and `ChunkStorage.writePoints` return when the points are durable. After an error `insertMany` leaves the store as it was, and the call can be repeated. An interrupted write is passed over when the store is opened (SONNY-8466).
+- `Store.loadFromDisk` and `ChunkStorage.queryRange` return an error for files or chunks that cannot be read, and `UnknownSeries` for chunks without a series key after loading all others. `insertMany` returns `SeriesIdCollision` for two series with one id (SONNY-8466).
+- `runRetention` removes expired chunks from the files and expired points from memory (SONNY-8466).
+- `ChunkStorage.writePoints` accepts points in any order. Sizes in the metadata are checked before memory is allocated (SONNY-8466).
 
 ## [0.1.22] - 2026-12-21
 

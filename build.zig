@@ -136,6 +136,37 @@ pub fn build(b: *std.Build) void {
     const run_integration_tests = b.addRunArtifact(integration_tests);
     integration_step.dependOn(&run_integration_tests.step);
 
+    // Random inserts with a power loss at a random change to the disk.
+    // `tests/disk_shim.zig` takes the place of functions of the Linux libc.
+    const crash_step = b.step("test-crash-model", "Compare a store with a model after power losses (Linux)");
+    const crash_options = b.addOptions();
+    crash_options.addOption(u64, "runs", b.option(u64, "crash-runs", "Number of stores in test-crash-model") orelse 60);
+    crash_options.addOption(?u64, "seed", b.option(u64, "crash-seed", "Seed of the first store in test-crash-model"));
+    const crash_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/crash_model.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = allocImports(b, &.{
+                .{ .name = "timeseries", .module = module },
+            }),
+        }),
+    });
+    crash_tests.root_module.addOptions("options", crash_options);
+    if (target.result.os.tag == .linux) {
+        crash_tests.root_module.addObject(b.addObject(.{
+            .name = "disk_shim",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/disk_shim.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        }));
+        crash_step.dependOn(&b.addRunArtifact(crash_tests).step);
+    }
+
     // Fuzz / property-based tests (separate test file with module import).
     const fuzz_step = b.step("fuzz", "Run fuzz and property-based tests");
     const fuzz_tests = b.addTest(.{

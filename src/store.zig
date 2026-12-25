@@ -8,6 +8,8 @@ const std = @import("std");
 const chunk_storage = @import("chunk_storage.zig");
 const observability = @import("observability");
 
+const log = std.log.scoped(.timeseries);
+
 /// Time-series data point.
 pub const Point = struct {
     ts: i64, // Unix timestamp in milliseconds
@@ -111,7 +113,9 @@ pub const Store = struct {
     chunk_store: ?*chunk_storage.ChunkStorage = null,
     config: StoreConfig = .{},
     /// Tracks unflushed point counts per series for flush-threshold logic.
-    unflushed: std.AutoHashMap(u128, usize),
+    /// The points of each series that are not in the files yet. They are
+    /// in `Series.points` as well.
+    unflushed: std.AutoHashMap(u128, std.ArrayListUnmanaged(Point)),
     /// Maps the lower-64 chunk series_id back to the full u128 hash for loadFromDisk.
     chunk_id_to_hash: std.AutoHashMap(u64, u128),
 
@@ -120,7 +124,7 @@ pub const Store = struct {
         return .{
             .allocator = allocator,
             .by_key = std.AutoHashMap(u128, *Series).init(allocator),
-            .unflushed = std.AutoHashMap(u128, usize).init(allocator),
+            .unflushed = .init(allocator),
             .chunk_id_to_hash = std.AutoHashMap(u64, u128).init(allocator),
         };
     }
@@ -131,7 +135,7 @@ pub const Store = struct {
             .allocator = allocator,
             .by_key = std.AutoHashMap(u128, *Series).init(allocator),
             .config = config,
-            .unflushed = std.AutoHashMap(u128, usize).init(allocator),
+            .unflushed = .init(allocator),
             .chunk_id_to_hash = std.AutoHashMap(u64, u128).init(allocator),
         };
 
@@ -149,8 +153,9 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
-        // Flush any unflushed data before shutdown.
-        self.sync() catch {};
+        // Flush any unflushed data before shutdown. Call `sync` first to
+        // handle the error.
+        self.sync() catch |err| log.warn("the last points could not be written: {s}", .{@errorName(err)});
 
         var it = self.by_key.valueIterator();
         while (it.next()) |sp| {
@@ -160,6 +165,8 @@ pub const Store = struct {
             self.allocator.destroy(s);
         }
         self.by_key.deinit();
+        var pending = self.unflushed.valueIterator();
+        while (pending.next()) |list| list.deinit(self.allocator);
         self.unflushed.deinit();
         self.chunk_id_to_hash.deinit();
 
@@ -181,7 +188,11 @@ pub const Store = struct {
 
     fn getOrCreateSeries(self: *Store, key: SeriesKey) !*Series {
         const hk = self.hashKey(key);
-        if (self.by_key.get(hk)) |sp| return sp;
+        if (self.by_key.get(hk)) |sp| {
+            // Two names with one hash would share their points.
+            if (sp.key.device_id != key.device_id or !std.mem.eql(u8, sp.key.metric, key.metric)) return error.SeriesIdCollision;
+            return sp;
+        }
         const s = try self.allocator.create(Series);
         errdefer self.allocator.destroy(s);
         const metric_dup = try self.allocator.dupe(u8, key.metric);
@@ -213,75 +224,76 @@ pub const Store = struct {
             return;
         }
 
-        const cmpFn = struct {
-            fn less(_: void, a: Point, b: Point) bool {
-                return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
-            }
-        }.less;
-
         // Check if the incoming batch can be fast-path appended:
         // 1. The batch must be sorted.
         // 2. The first element of the batch must be >= the last existing element.
         const existing_len = s.points.items.len;
         var batch_sorted = true;
         for (1..pts.len) |i| {
-            if (cmpFn({}, pts[i], pts[i - 1])) {
+            if (lessThan({}, pts[i], pts[i - 1])) {
                 batch_sorted = false;
                 break;
             }
         }
 
         const can_append = batch_sorted and (existing_len == 0 or
-            !cmpFn({}, pts[0], s.points.items[existing_len - 1]));
+            !lessThan({}, pts[0], s.points.items[existing_len - 1]));
 
-        try s.points.appendSlice(self.allocator, pts);
+        // Everything that can fail comes before the first change.
+        try s.points.ensureUnusedCapacity(self.allocator, pts.len);
+        if (self.chunk_store) |cs| try self.persist(cs, key, pts);
+        s.points.appendSliceAssumeCapacity(pts);
 
         if (!can_append) {
             // Fallback: full sort when batch is unordered or overlaps existing data.
-            std.sort.pdq(Point, s.points.items, {}, cmpFn);
-        }
-
-        // Persist: track unflushed count and flush when threshold is reached.
-        if (self.chunk_store) |cs| {
-            const hk = self.hashKey(key);
-            const chunk_id = chunkSeriesId(hk);
-
-            // Register the reverse mapping for loadFromDisk.
-            const id_gop = try self.chunk_id_to_hash.getOrPut(chunk_id);
-            if (!id_gop.found_existing) {
-                // SEC-3: don't commit the mapping until saveSeriesKeyMeta
-                // succeeds. If it fails (e.g. error.MetricNameTooLong), roll
-                // back the just-added entry so a retried insertMany with the
-                // same key sees found_existing == false again and re-runs
-                // the guard — otherwise chunk data could be persisted with
-                // no corresponding series_meta.dat record.
-                errdefer _ = self.chunk_id_to_hash.remove(chunk_id);
-
-                // Save series key metadata for loadFromDisk recovery. Only
-                // needed the first time we see this chunk_id in this
-                // process — either brand new (not yet on disk) or just
-                // hydrated from series_meta.dat by loadAllSeriesKeyMeta
-                // (already persisted). Gating avoids an O(existing-series)
-                // file rescan on every insertMany call.
-                try self.saveSeriesKeyMeta(key, chunk_id);
-
-                id_gop.value_ptr.* = hk;
-            }
-
-            const gop = try self.unflushed.getOrPut(hk);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = 0;
-            }
-            gop.value_ptr.* += pts.len;
-
-            if (gop.value_ptr.* >= cs.config.max_points_per_chunk) {
-                // Flush all points in this series to a new chunk.
-                try cs.writePoints(chunk_id, s.points.items);
-                gop.value_ptr.* = 0;
-            }
+            std.sort.pdq(Point, s.points.items, {}, lessThan);
         }
 
         observability.endTimeseriesSpan(__obs_span, true, @intCast(pts.len));
+    }
+
+    /// Add `pts` to the unflushed points of the series, and write all of
+    /// those to a chunk when they reach `max_points_per_chunk`. After an
+    /// error the unflushed points are what they were before.
+    fn persist(self: *Store, cs: *chunk_storage.ChunkStorage, key: SeriesKey, pts: []const Point) !void {
+        const hk = self.hashKey(key);
+        const chunk_id = chunkSeriesId(hk);
+
+        // Register the reverse mapping for loadFromDisk.
+        const id_gop = try self.chunk_id_to_hash.getOrPut(chunk_id);
+        if (!id_gop.found_existing) {
+            // SEC-3: don't commit the mapping until saveSeriesKeyMeta
+            // succeeds. If it fails (e.g. error.MetricNameTooLong), roll
+            // back the just-added entry so a retried insertMany with the
+            // same key sees found_existing == false again and re-runs
+            // the guard — otherwise chunk data could be persisted with
+            // no corresponding series_meta.dat record.
+            errdefer _ = self.chunk_id_to_hash.remove(chunk_id);
+
+            // Save series key metadata for loadFromDisk recovery. Only
+            // needed the first time we see this chunk_id in this
+            // process — either brand new (not yet on disk) or just
+            // hydrated from series_meta.dat by loadFromDisk (already
+            // persisted). Gating avoids an O(existing-series)
+            // file rescan on every insertMany call.
+            try self.saveSeriesKeyMeta(key, chunk_id);
+
+            id_gop.value_ptr.* = hk;
+        } else if (id_gop.value_ptr.* != hk) {
+            // The files know a series by half of its hash only.
+            return error.SeriesIdCollision;
+        }
+
+        const gop = try self.unflushed.getOrPut(hk);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        const pending = gop.value_ptr;
+        const before = pending.items.len;
+        try pending.appendSlice(self.allocator, pts);
+        if (pending.items.len < cs.config.max_points_per_chunk) return;
+
+        errdefer pending.shrinkRetainingCapacity(before);
+        try cs.writePoints(chunk_id, pending.items);
+        pending.clearRetainingCapacity();
     }
 
     /// Get the last point in a series.
@@ -485,7 +497,8 @@ pub const Store = struct {
     // Persistence helpers
     // ========================================================================
 
-    /// Flush all unflushed in-memory points to ChunkStorage.
+    /// Flush all unflushed in-memory points to ChunkStorage. They are
+    /// durable when this returns; after an error they stay unflushed.
     /// Called from deinit and can be called explicitly.
     ///
     /// `sync` is the timeseries compact/flush operation — it forces
@@ -504,62 +517,75 @@ pub const Store = struct {
             return;
         };
 
-        var ufit = self.unflushed.iterator();
+        var batches: std.ArrayListUnmanaged(chunk_storage.ChunkStorage.Batch) = .empty;
+        defer batches.deinit(self.allocator);
         var flushed_total: u64 = 0;
+        var ufit = self.unflushed.iterator();
         while (ufit.next()) |entry| {
-            const count = entry.value_ptr.*;
-            if (count == 0) continue;
-
-            const hk = entry.key_ptr.*;
-            const series = self.by_key.get(hk) orelse continue;
-            if (series.points.items.len == 0) continue;
-
-            const chunk_id = chunkSeriesId(hk);
-            try cs.writePoints(chunk_id, series.points.items);
-            flushed_total += @intCast(series.points.items.len);
-            entry.value_ptr.* = 0;
+            const pending = entry.value_ptr.items;
+            if (pending.len == 0) continue;
+            try batches.append(self.allocator, .{ .series_id = chunkSeriesId(entry.key_ptr.*), .points = pending });
+            flushed_total += pending.len;
         }
+        try cs.writeBatches(batches.items);
+        var written = self.unflushed.valueIterator();
+        while (written.next()) |list| list.clearRetainingCapacity();
 
         observability.endTimeseriesSpan(__obs_span, true, flushed_total);
     }
 
     /// Load all persisted data from ChunkStorage into memory.
     /// Call after initWithConfig to hydrate the store on startup.
+    ///
+    /// Writes nothing. Each series then has the points in the files and
+    /// those not flushed yet. Points that an earlier version wrote
+    /// repeatedly are taken once, see `mergeChunks`.
+    ///
+    /// Any chunk that cannot be read is an error. So is a series whose key
+    /// is not in series_meta.dat (`error.UnknownSeries`), but only after all
+    /// others have been loaded.
     pub fn loadFromDisk(self: *Store) !void {
         const cs = self.chunk_store orelse return;
 
-        // Load series key metadata first.
-        try self.loadAllSeriesKeyMeta();
+        var names = try self.readSeriesNames(cs);
+        defer names.deinit(self.allocator);
+        var keys = std.AutoHashMap(u64, SeriesKey).init(self.allocator);
+        defer keys.deinit();
+        var it: SeriesNames.Iterator = .{ .bytes = names.items };
+        while (try it.next()) |entry| {
+            try keys.put(entry.chunk_id, entry.key);
+            try self.chunk_id_to_hash.put(entry.chunk_id, hashKeyStatic(entry.key));
+        }
 
-        // Iterate over all chunk metadata entries and load by series.
-        var loaded_series = std.AutoHashMap(u64, bool).init(self.allocator);
-        defer loaded_series.deinit();
-
-        for (cs.chunks.items) |chunk| {
-            const sid = chunk.series_id;
-            if (loaded_series.get(sid) != null) continue;
-            try loaded_series.put(sid, true);
-
-            // Look up the SeriesKey from the metadata file.
-            const key = try self.readSeriesKeyForChunkId(sid) orelse continue;
-            defer self.allocator.free(key.metric);
-
-            // Query all points for this series from disk (full time range).
-            const points = try cs.queryRange(sid, std.math.minInt(i64), std.math.maxInt(i64), self.allocator);
-            defer self.allocator.free(points);
-
-            if (points.len > 0) {
-                try self.insertMany(key, points);
-                // Reset unflushed counter since this data is already on disk.
-                const hk = self.hashKey(key);
-                if (self.unflushed.getPtr(hk)) |ptr| {
-                    ptr.* = 0;
-                }
-            }
+        var unknown: usize = 0;
+        var series = cs.index.iterator();
+        while (series.next()) |entry| {
+            if (entry.value_ptr.items.len == 0) continue;
+            const key = keys.get(entry.key_ptr.*) orelse {
+                unknown += 1;
+                continue;
+            };
+            try self.loadSeries(cs, key, entry.value_ptr.items);
+        }
+        if (unknown > 0) {
+            log.warn("{d} series without a key in series_meta.dat were not loaded", .{unknown});
+            return error.UnknownSeries;
         }
     }
 
-    /// Run retention policy on the underlying ChunkStorage.
+    fn loadSeries(self: *Store, cs: *chunk_storage.ChunkStorage, key: SeriesKey, chunks: []const usize) !void {
+        const s = try self.getOrCreateSeries(key);
+        var points = try mergeChunks(self.allocator, cs, chunks);
+        errdefer points.deinit(self.allocator);
+        if (self.unflushed.get(self.hashKey(key))) |pending| try points.appendSlice(self.allocator, pending.items);
+        std.sort.pdq(Point, points.items, {}, lessThan);
+        s.points.deinit(self.allocator);
+        s.points = points;
+    }
+
+    /// Run retention policy on the underlying ChunkStorage, and drop the
+    /// points older than `retention_days` from memory. (An old point in a
+    /// chunk with newer ones comes back with the next load.)
     ///
     /// Span name `"ts.retention"`. Like `sync`, retention is global —
     /// no single metric — so `ts.metric` is "".
@@ -573,6 +599,12 @@ pub const Store = struct {
             return;
         };
         try cs.runRetention(current_time);
+
+        const cutoff = current_time -| @as(i64, cs.config.retention_days) * 24 * 60 * 60 * 1000;
+        var series = self.by_key.valueIterator();
+        while (series.next()) |s| dropBefore(&s.*.points, cutoff);
+        var pending = self.unflushed.valueIterator();
+        while (pending.next()) |list| dropBefore(list, cutoff);
         observability.endTimeseriesSpan(__obs_span, true, 0);
     }
 
@@ -601,163 +633,180 @@ pub const Store = struct {
         defer file.close(io);
 
         // Check if this chunk_id is already in the file to avoid duplicates.
-        var pos: u64 = 0;
-        while (true) {
-            var id_buf: [8]u8 = undefined;
-            const id_read = file.readPositionalAll(io, &id_buf, pos) catch break;
-            if (id_read < 8) break;
-            pos += id_read;
-            const existing_id = std.mem.readInt(u64, &id_buf, .little);
-
-            var dev_buf: [8]u8 = undefined;
-            const dev_read = file.readPositionalAll(io, &dev_buf, pos) catch break;
-            if (dev_read < 8) break;
-            pos += dev_read;
-
-            var len_buf: [4]u8 = undefined;
-            const len_read = file.readPositionalAll(io, &len_buf, pos) catch break;
-            if (len_read < 4) break;
-            pos += len_read;
-            const metric_len = std.mem.readInt(u32, &len_buf, .little);
-
-            // Skip metric bytes.
-            pos += metric_len;
-
-            if (existing_id == chunk_id) return; // Already stored.
+        const names = try self.allocator.alloc(u8, std.math.cast(usize, try file.length(io)) orelse return error.CorruptMeta);
+        defer self.allocator.free(names);
+        if (try file.readPositionalAll(io, names, 0) != names.len) return error.CorruptMeta;
+        var it: SeriesNames.Iterator = .{ .bytes = names };
+        while (try it.next()) |entry| {
+            if (entry.chunk_id == chunk_id) return; // Already stored.
         }
 
-        // Append at end of file.
-        var write_pos = file.length(io) catch 0;
-
-        // Write: chunk_id (8) | device_id (8) | metric_len (4) | metric (N).
-        var id_bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &id_bytes, chunk_id, .little);
-        try file.writePositionalAll(io, &id_bytes, write_pos);
-        write_pos += 8;
-
-        var dev_bytes: [8]u8 = undefined;
-        std.mem.writeInt(i64, &dev_bytes, key.device_id, .little);
-        try file.writePositionalAll(io, &dev_bytes, write_pos);
-        write_pos += 8;
-
-        var len_bytes: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_bytes, @intCast(key.metric.len), .little);
-        try file.writePositionalAll(io, &len_bytes, write_pos);
-        write_pos += 4;
-
-        try file.writePositionalAll(io, key.metric, write_pos);
+        // Append behind the last whole record: chunk_id (8) | device_id (8)
+        // | metric_len (4) | metric (N).
+        const record = try self.allocator.alloc(u8, SeriesNames.header_size + key.metric.len);
+        defer self.allocator.free(record);
+        std.mem.writeInt(u64, record[0..8], chunk_id, .little);
+        std.mem.writeInt(i64, record[8..16], key.device_id, .little);
+        std.mem.writeInt(u32, record[16..20], @intCast(key.metric.len), .little);
+        @memcpy(record[SeriesNames.header_size..], key.metric);
+        if (names.len > it.end) try file.setLength(io, it.end);
+        errdefer file.setLength(io, it.end) catch {};
+        try file.writePositionalAll(io, record, it.end);
+        try file.sync(io);
+        if (it.end == 0) try chunk_storage.syncDir(io, cs.dir);
     }
 
-    /// Load all series key metadata entries into chunk_id_to_hash map.
-    fn loadAllSeriesKeyMeta(self: *Store) !void {
-        const cs = self.chunk_store orelse return;
+    /// The content of series_meta.dat, empty if there is none.
+    fn readSeriesNames(self: *Store, cs: *chunk_storage.ChunkStorage) !std.ArrayListUnmanaged(u8) {
         const io = std.Io.Threaded.global_single_threaded.io();
-
         // SEC-1: never follow a symlink at this path — a planted symlink
         // pointing elsewhere could otherwise cause an attacker-controlled
         // file's bytes to be read and parsed as trusted series metadata.
-        // loadFromDisk already tolerates a missing/failed series_meta.dat
-        // (this whole open is wrapped in `catch return`), so blocking the
-        // symlink here degrades gracefully instead of disclosing data.
         // NEW-4: open RELATIVE to `cs.dir` (already resolved component-by-
         // component with no-follow semantics) instead of via a
         // concatenated path string, so a directory-component symlink in
         // data_dir can't redirect this read either.
-        const file = cs.dir.openFile(io, "series_meta.dat", .{ .follow_symlinks = false }) catch return;
+        const file = cs.dir.openFile(io, "series_meta.dat", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return .empty,
+            else => return err,
+        };
         defer file.close(io);
-
-        var pos: u64 = 0;
-        while (true) {
-            var id_buf: [8]u8 = undefined;
-            const id_read = file.readPositionalAll(io, &id_buf, pos) catch break;
-            if (id_read < 8) break;
-            pos += id_read;
-            const chunk_id = std.mem.readInt(u64, &id_buf, .little);
-
-            var dev_buf: [8]u8 = undefined;
-            const dev_read = file.readPositionalAll(io, &dev_buf, pos) catch break;
-            if (dev_read < 8) break;
-            pos += dev_read;
-            const device_id = std.mem.readInt(i64, &dev_buf, .little);
-
-            var len_buf: [4]u8 = undefined;
-            const len_read = file.readPositionalAll(io, &len_buf, pos) catch break;
-            if (len_read < 4) break;
-            pos += len_read;
-            const metric_len = std.mem.readInt(u32, &len_buf, .little);
-            if (metric_len > MAX_METRIC_LEN) return error.CorruptMeta;
-
-            const metric = try self.allocator.alloc(u8, metric_len);
-            const m_read = file.readPositionalAll(io, metric, pos) catch {
-                self.allocator.free(metric);
-                break;
-            };
-            if (m_read < metric_len) {
-                self.allocator.free(metric);
-                break;
-            }
-            pos += m_read;
-
-            // Compute the hash and register the mapping.
-            const key = SeriesKey{ .device_id = device_id, .metric = metric };
-            const hk = hashKeyStatic(key);
-            self.allocator.free(metric);
-
-            try self.chunk_id_to_hash.put(chunk_id, hk);
-        }
-    }
-
-    /// Read a specific series key from the metadata file given a chunk_id.
-    fn readSeriesKeyForChunkId(self: *Store, target_chunk_id: u64) !?SeriesKey {
-        const cs = self.chunk_store orelse return null;
-        const io = std.Io.Threaded.global_single_threaded.io();
-
-        // SEC-1: same rationale as loadAllSeriesKeyMeta — never follow a
-        // symlink planted at this path. NEW-4: open relative to `cs.dir`.
-        const file = cs.dir.openFile(io, "series_meta.dat", .{ .follow_symlinks = false }) catch return null;
-        defer file.close(io);
-
-        var pos: u64 = 0;
-        while (true) {
-            var id_buf: [8]u8 = undefined;
-            const id_read = file.readPositionalAll(io, &id_buf, pos) catch break;
-            if (id_read < 8) break;
-            pos += id_read;
-            const chunk_id = std.mem.readInt(u64, &id_buf, .little);
-
-            var dev_buf: [8]u8 = undefined;
-            const dev_read = file.readPositionalAll(io, &dev_buf, pos) catch break;
-            if (dev_read < 8) break;
-            pos += dev_read;
-            const device_id = std.mem.readInt(i64, &dev_buf, .little);
-
-            var len_buf: [4]u8 = undefined;
-            const len_read = file.readPositionalAll(io, &len_buf, pos) catch break;
-            if (len_read < 4) break;
-            pos += len_read;
-            const metric_len = std.mem.readInt(u32, &len_buf, .little);
-            if (metric_len > MAX_METRIC_LEN) return error.CorruptMeta;
-
-            const metric = try self.allocator.alloc(u8, metric_len);
-            const m_read = file.readPositionalAll(io, metric, pos) catch {
-                self.allocator.free(metric);
-                break;
-            };
-            if (m_read < metric_len) {
-                self.allocator.free(metric);
-                break;
-            }
-            pos += m_read;
-
-            if (chunk_id == target_chunk_id) {
-                return SeriesKey{ .device_id = device_id, .metric = metric };
-            }
-            self.allocator.free(metric);
-        }
-
-        return null;
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer bytes.deinit(self.allocator);
+        try bytes.resize(self.allocator, std.math.cast(usize, try file.length(io)) orelse return error.CorruptMeta);
+        if (try file.readPositionalAll(io, bytes.items, 0) != bytes.items.len) return error.CorruptMeta;
+        return bytes;
     }
 };
+
+/// Records of series_meta.dat. The chunk id is half of the hash of the key,
+/// which tells a whole record from the rest of an interrupted write.
+const SeriesNames = struct {
+    const header_size = 20;
+    const Entry = struct { chunk_id: u64, key: SeriesKey };
+
+    const Iterator = struct {
+        bytes: []const u8,
+        /// End of the last whole record.
+        end: usize = 0,
+
+        /// The next whole record; its metric points into `bytes`. An
+        /// interrupted write is passed over: earlier versions wrote on
+        /// behind it. Anything else is `error.CorruptMeta`.
+        fn next(self: *Iterator) !?Entry {
+            for (self.end..self.bytes.len) |start| {
+                const entry = parse(self.bytes[start..]) orelse continue;
+                self.end = start + header_size + entry.key.metric.len;
+                return entry;
+            }
+            const rest = self.bytes[self.end..];
+            if (rest.len < header_size or std.mem.allEqual(u8, rest, 0)) return null;
+            const metric_len = std.mem.readInt(u32, rest[16..20], .little);
+            if (metric_len > MAX_METRIC_LEN or rest.len >= header_size + metric_len) return error.CorruptMeta;
+            return null;
+        }
+
+        fn parse(bytes: []const u8) ?Entry {
+            if (bytes.len < header_size) return null;
+            const metric_len = std.mem.readInt(u32, bytes[16..20], .little);
+            if (metric_len > MAX_METRIC_LEN or bytes.len - header_size < metric_len) return null;
+            const entry: Entry = .{
+                .chunk_id = std.mem.readInt(u64, bytes[0..8], .little),
+                .key = .{
+                    .device_id = std.mem.readInt(i64, bytes[8..16], .little),
+                    .metric = bytes[header_size..][0..metric_len],
+                },
+            };
+            return if (chunkSeriesId(hashKeyStatic(entry.key)) == entry.chunk_id) entry else null;
+        }
+    };
+};
+
+fn lessThan(_: void, a: Point, b: Point) bool {
+    return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
+}
+
+fn dropBefore(points: *std.ArrayListUnmanaged(Point), cutoff: i64) void {
+    var kept: usize = 0;
+    for (points.items) |p| {
+        if (p.ts < cutoff) continue;
+        points.items[kept] = p;
+        kept += 1;
+    }
+    points.shrinkRetainingCapacity(kept);
+}
+
+/// The points in `chunks` of one series, each as often as it was inserted.
+///
+/// A chunk of the current format (`gorilla_wide`) holds points that are in no
+/// other. The versions that wrote the legacy format wrote all points in
+/// memory to every chunk instead. So a chunk of theirs holds either
+///
+///   - everything of all chunks before it, if the process had loaded them
+///     (repeats included, because it took over all of them),
+///   - everything of the chunk just before it, if the same process wrote
+///     that, or
+///   - only points of its own, if the process had not loaded the others.
+///
+/// The first of these that is true says what is new in the chunk. Two
+/// measurements with the same time and value count as two: a chunk with
+/// both has the pair once more than what it repeats. Only a producer that
+/// itself sent every single earlier point a second time looks like the first
+/// case, and those points are then taken once.
+fn mergeChunks(allocator: std.mem.Allocator, cs: *chunk_storage.ChunkStorage, chunks: []const usize) !std.ArrayListUnmanaged(Point) {
+    var result: std.ArrayListUnmanaged(Point) = .empty;
+    errdefer result.deinit(allocator);
+    // Of the chunks of earlier versions so far, both sorted: all points, and
+    // those of the last chunk.
+    var all: std.ArrayListUnmanaged(Point) = .empty;
+    defer all.deinit(allocator);
+    var last: []Point = &.{};
+    defer allocator.free(last);
+
+    for (chunks) |idx| {
+        const chunk = cs.chunks.items[idx];
+        const points = try cs.readChunk(chunk, allocator);
+        if (chunk.compression == .gorilla_wide) {
+            defer allocator.free(points);
+            try result.appendSlice(allocator, points);
+            continue;
+        }
+        {
+            errdefer allocator.free(points);
+            if (!std.sort.isSorted(Point, points, {}, lessThan)) std.sort.pdq(Point, points, {}, lessThan);
+            const repeated = if (containsAll(points, all.items)) all.items else if (containsAll(points, last)) last else &.{};
+            try appendNew(allocator, &result, points, repeated);
+            try all.appendSlice(allocator, points);
+        }
+        std.sort.pdq(Point, all.items, {}, lessThan);
+        allocator.free(last);
+        last = points;
+    }
+    return result;
+}
+
+/// Whether `points` has every point of `part`, as many times. Both sorted.
+fn containsAll(points: []const Point, part: []const Point) bool {
+    if (part.len > points.len) return false;
+    var i: usize = 0;
+    for (part) |p| {
+        while (i < points.len and lessThan({}, points[i], p)) i += 1;
+        if (i == points.len or lessThan({}, p, points[i])) return false;
+        i += 1;
+    }
+    return true;
+}
+
+/// Append `points` without `repeated`, which it contains. Both sorted.
+fn appendNew(allocator: std.mem.Allocator, result: *std.ArrayListUnmanaged(Point), points: []const Point, repeated: []const Point) !void {
+    try result.ensureUnusedCapacity(allocator, points.len - repeated.len);
+    var i: usize = 0;
+    for (points) |p| {
+        if (i < repeated.len and !lessThan({}, p, repeated[i])) {
+            i += 1;
+        } else result.appendAssumeCapacity(p);
+    }
+}
 
 /// Extract the lower 64 bits of a u128 hash for use as ChunkStorage series_id.
 fn chunkSeriesId(hk: u128) u64 {
@@ -1250,7 +1299,7 @@ test "store: init backward compat — in-memory only" {
     try std.testing.expect(st.chunk_store == null);
 }
 
-test "store: loadAllSeriesKeyMeta does not follow a symlinked series_meta.dat (SEC-1)" {
+test "store: loadFromDisk does not follow a symlinked series_meta.dat (SEC-1)" {
     // POSIX-only: relies on O_NOFOLLOW semantics for symlinks.
     if (@import("builtin").os.tag == .windows) return;
 
@@ -1298,18 +1347,13 @@ test "store: loadAllSeriesKeyMeta does not follow a symlinked series_meta.dat (S
     try std.Io.Dir.symLinkAbsolute(io, planted_path, meta_path, .{});
 
     // Re-open the store and attempt to hydrate series-key metadata. The
-    // symlink must not be followed: loadAllSeriesKeyMeta should degrade
-    // gracefully (no crash, no error) and must not ingest the planted
-    // record.
+    // symlink must not be followed: that is an error, and the planted
+    // record is not ingested.
     var st2 = try Store.initWithConfig(allocator, .{ .data_dir = test_dir });
     defer st2.deinit();
 
-    try st2.loadAllSeriesKeyMeta();
+    try std.testing.expectError(error.SymLinkLoop, st2.loadFromDisk());
     try std.testing.expectEqual(@as(usize, 0), st2.chunk_id_to_hash.count());
-
-    // loadFromDisk (the real public entrypoint) must also not crash and
-    // must degrade gracefully.
-    try st2.loadFromDisk();
 }
 
 test "store: saveSeriesKeyMeta does not follow a symlinked series_meta.dat write path (NEW-3)" {
