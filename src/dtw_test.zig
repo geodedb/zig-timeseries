@@ -464,3 +464,39 @@ test "DTW: no allocation failure leaks or goes unreported" {
         try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{variant});
     }
 }
+
+test "open-end DTW: a non-finite tail of the second series is refused" {
+    const a = [_]f64{ 1, 2 };
+    for ([_]f64{ nan, inf, -inf }) |tail| {
+        const b = [_]f64{ 1, 2, 3, tail };
+        try testing.expectError(error.InvalidInput, dtw.openEndDTW(testing.allocator, &a, &b, 0));
+        try testing.expectError(error.InvalidInput, dtw.openEndDTW(testing.allocator, &a, &b, 1));
+    }
+}
+
+test "soft DTW: no allocation failure leaks or goes unreported" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            _ = try dtw.softDTW(allocator, &.{ 1, 5, 2, 4 }, &.{ 2, 4, 1 }, 1);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
+}
+
+test "LB_Keogh: huge bands on series beyond the stack buffers" {
+    const len = 8200;
+    const a = try testing.allocator.alloc(f64, len);
+    defer testing.allocator.free(a);
+    const b = try testing.allocator.alloc(f64, len);
+    defer testing.allocator.free(b);
+    for (a, b, 0..) |*x, *y, i| {
+        x.* = @floatFromInt(i % 7);
+        y.* = @floatFromInt(i % 4);
+    }
+    // The envelope is 0 to 3: only the 4, 5 and 6 in `a` lie outside.
+    var sum: f64 = 0;
+    for (a) |x| sum += @max(x - 3, 0) * @max(x - 3, 0);
+    for ([_]usize{ len, std.math.maxInt(usize) - 1, std.math.maxInt(usize) }) |band| {
+        try testing.expectApproxEqAbs(@sqrt(sum), dtw.lbKeogh(a, b, band), 1e-9);
+    }
+}
