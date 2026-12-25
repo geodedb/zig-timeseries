@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New chunks use the compression tag `gorilla_wide`, an encoding that represents every 64-bit timestamp. Existing chunks stay readable; earlier versions refuse a data directory with new chunks. Chunks whose timestamps contradict their metadata return `LegacyTimestampMismatch` or `CorruptChunk` (SONNY-8466).
 - Timestamps in existing chunks are restored where only one solution exists. `ChunkStorage.writePoints` returns `ChunkTooLarge` for a chunk that could not be loaded again (SONNY-8466).
 - `preprocess.resample` returns an error for non-finite input, for fewer values than times, and for grids that cannot fit in memory (SONNY-8466).
+- The DTW functions return `InvalidInput` for non-finite values, for a band below the difference of the lengths and when no finite distance exists. Bands and descriptor lengths may take any size (SONNY-8466).
 
 ## [0.1.22] - 2026-12-21
 

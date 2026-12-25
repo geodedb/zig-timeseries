@@ -22,6 +22,8 @@ int ts_version(void);
 
 /* Constrained DTW with Sakoe-Chiba band.
  * Returns 0 on success, -1 on error.
+ * band: 0 or less for no constraint; otherwise at least the difference of
+ *       the lengths. The other DTW functions with a band follow this rule.
  * path_cap: maximum number of entries the path_i/path_j buffers can hold.
  *           If the path length exceeds path_cap, returns -1.
  * a and b must be non-NULL. */

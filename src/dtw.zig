@@ -23,8 +23,15 @@ const TsError = types.TsError;
 /// Maximum number of f64 elements allowed in a single allocation (256 MB cap).
 const MAX_ALLOC_ELEMENTS: usize = 256 * 1024 * 1024 / @sizeOf(f64);
 
+fn allFinite(values: []const f64) bool {
+    for (values) |v| if (!math.isFinite(v)) return false;
+    return true;
+}
+
 /// Walk backward through a DTW cost matrix from (start_i, start_j) choosing the
 /// minimum-cost neighbor at each step. Returns the warp path in forward order.
+/// The cost at the start must be finite; every cell on the way then has a
+/// finite neighbor.
 fn backtrackPath(
     allocator: std.mem.Allocator,
     cost_flat: []const f64,
@@ -32,6 +39,7 @@ fn backtrackPath(
     start_i: usize,
     start_j: usize,
 ) (TsError || error{OutOfMemory})![]PathPoint {
+    if (!math.isFinite(cost_flat[start_i * m + start_j])) return TsError.InvalidInput;
     const max_path = start_i + start_j + 2;
     const rev = try allocator.alloc(PathPoint, max_path);
     defer allocator.free(rev);
@@ -64,6 +72,7 @@ fn backtrackPath(
             nj = pj - 1;
         }
 
+        if (ni == pi and nj == pj) return TsError.InvalidInput;
         pi = ni;
         pj = nj;
     }
@@ -82,7 +91,9 @@ fn backtrackPath(
 /// Returns the DTW distance and the warp path. The caller owns the path
 /// allocation and must free it via `result.deinit(allocator)`.
 ///
-/// `band` of 0 means no constraint (full DTW).
+/// `band` of 0 means no constraint (full DTW). Returns `error.InvalidInput`
+/// for empty or non-finite series, for a band below the difference of the
+/// lengths, and when the distance exceeds the range of f64.
 pub fn constrainedDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -92,8 +103,10 @@ pub fn constrainedDTW(
     const n = a.len;
     const m = b.len;
     if (n == 0 or m == 0) return TsError.InvalidInput;
+    if (!allFinite(a) or !allFinite(b)) return TsError.InvalidInput;
 
     const w: usize = if (band == 0) @max(n, m) else band;
+    if (@max(n, m) - @min(n, m) > w) return TsError.InvalidInput;
 
     const size = std.math.mul(usize, n, m) catch return TsError.AllocationTooLarge;
     if (size > MAX_ALLOC_ELEMENTS) return TsError.AllocationTooLarge;
@@ -132,7 +145,8 @@ pub fn constrainedDTW(
 
 /// Derivative DTW: computes DTW on first-difference representation.
 ///
-/// Requires both input slices to have length >= 2.
+/// Requires both input slices to have length >= 2. The band applies to the
+/// differences and follows the rules of `constrainedDTW`.
 pub fn derivativeDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -153,6 +167,9 @@ pub fn derivativeDTW(
 }
 
 /// Open-end DTW: alignment need not reach end of second series.
+///
+/// Follows the rules of `constrainedDTW`, except that a band may be below
+/// the difference of the lengths when the second series is the longer one.
 pub fn openEndDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -162,8 +179,10 @@ pub fn openEndDTW(
     const n = a.len;
     const m = b.len;
     if (n == 0 or m == 0) return TsError.InvalidInput;
+    if (!allFinite(a) or !allFinite(b)) return TsError.InvalidInput;
 
     const w: usize = if (band == 0) @max(n, m) else band;
+    if (n > m and n - m > w) return TsError.InvalidInput;
 
     const size = std.math.mul(usize, n, m) catch return TsError.AllocationTooLarge;
     if (size > MAX_ALLOC_ELEMENTS) return TsError.AllocationTooLarge;
@@ -210,7 +229,38 @@ pub fn openEndDTW(
     };
 }
 
+fn squaredDifference(x: f64, y: f64) f64 {
+    const d = x - y;
+    return d * d;
+}
+
+/// Sum of squared differences between the windows of `len` values around
+/// a[i] and b[j]. Positions where both windows are past the same end all
+/// contribute the same and are counted instead of visited.
+fn descriptorCost(a: []const f64, b: []const f64, i: usize, j: usize, len: usize) f64 {
+    const half = len / 2;
+    const before = @min(half, @max(i, j));
+    const after = @min(len - half - 1, @max(a.len - 1 - i, b.len - 1 - j));
+
+    var cost: f64 = 0;
+    for (0..before) |k| cost += squaredDifference(a[i -| (before - k)], b[j -| (before - k)]);
+    for (0..after + 1) |k| cost += squaredDifference(a[@min(i + k, a.len - 1)], b[@min(j + k, b.len - 1)]);
+
+    const skipped_before = half - before;
+    const skipped_after = len - half - 1 - after;
+    if (skipped_before > 0) {
+        cost += @as(f64, @floatFromInt(skipped_before)) * squaredDifference(a[0], b[0]);
+    }
+    if (skipped_after > 0) {
+        cost += @as(f64, @floatFromInt(skipped_after)) * squaredDifference(a[a.len - 1], b[b.len - 1]);
+    }
+    return cost;
+}
+
 /// Shape DTW: DTW using local shape descriptors of specified length.
+///
+/// Descriptors reaching past an end of a series repeat its end value.
+/// Follows the rules of `constrainedDTW`.
 pub fn shapeDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -221,8 +271,10 @@ pub fn shapeDTW(
     const n = a.len;
     const m = b.len;
     if (n == 0 or m == 0 or descriptor_len == 0) return TsError.InvalidInput;
+    if (!allFinite(a) or !allFinite(b)) return TsError.InvalidInput;
 
     const w: usize = if (band == 0) @max(n, m) else band;
+    if (@max(n, m) - @min(n, m) > w) return TsError.InvalidInput;
 
     const size = std.math.mul(usize, n, m) catch return TsError.AllocationTooLarge;
     if (size > MAX_ALLOC_ELEMENTS) return TsError.AllocationTooLarge;
@@ -237,17 +289,7 @@ pub fn shapeDTW(
                 continue;
             }
 
-            // Shape descriptor distance: sum of squared diffs in local windows.
-            var local_cost: f64 = 0;
-            const half = descriptor_len / 2;
-            for (0..descriptor_len) |k| {
-                const ai_idx = if (i + k >= half) i + k - half else 0;
-                const bj_idx = if (j + k >= half) j + k - half else 0;
-                const ai_val = if (ai_idx < n) a[ai_idx] else a[n - 1];
-                const bj_val = if (bj_idx < m) b[bj_idx] else b[m - 1];
-                const dd = ai_val - bj_val;
-                local_cost += dd * dd;
-            }
+            const local_cost = descriptorCost(a, b, i, j, descriptor_len);
 
             var min_prev: f64 = math.inf(f64);
             if (i > 0 and j > 0) min_prev = cost_flat[(i - 1) * m + (j - 1)];
@@ -271,6 +313,9 @@ pub fn shapeDTW(
 /// Soft DTW: differentiable distance using log-sum-exp smoothing.
 /// Uses a 2-row rolling buffer instead of a full n*m matrix since only
 /// the previous row is needed and no backtracking is performed.
+///
+/// A `gamma` that is not above 0 selects 1. Returns `error.InvalidInput` for
+/// empty or non-finite series and when the distance is not finite.
 pub fn softDTW(
     allocator: std.mem.Allocator,
     a: []const f64,
@@ -280,6 +325,7 @@ pub fn softDTW(
     const n = a.len;
     const m = b.len;
     if (n == 0 or m == 0) return TsError.InvalidInput;
+    if (!allFinite(a) or !allFinite(b)) return TsError.InvalidInput;
 
     const g = if (gamma > 0) gamma else 1.0;
 
@@ -328,6 +374,11 @@ pub fn softDTW(
                 if (candidates[k] < cmin) cmin = candidates[k];
             }
 
+            if (math.isInf(cmin)) {
+                curr_row[j] = cmin;
+                continue;
+            }
+
             var sum_exp: f64 = 0;
             for (0..count) |k| {
                 sum_exp += @exp(-(candidates[k] - cmin) / g);
@@ -342,7 +393,8 @@ pub fn softDTW(
     }
 
     // After the last row iteration, curr_row still holds the final row.
-    return curr_row[m - 1];
+    const distance = curr_row[m - 1];
+    return if (math.isFinite(distance)) distance else TsError.InvalidInput;
 }
 
 /// LB_Keogh lower bound on DTW distance.
@@ -374,7 +426,7 @@ pub fn lbKeogh(
         var lb: f64 = 0;
         for (0..len) |i| {
             const lo = if (i >= w) i - w else 0;
-            const hi = @min(i + w + 1, m);
+            const hi = @min(i +| w +| 1, m);
 
             var upper: f64 = -math.inf(f64);
             var lower: f64 = math.inf(f64);
@@ -406,7 +458,7 @@ pub fn lbKeogh(
 
         for (0..len) |i| {
             const lo = if (i >= w) i - w else 0;
-            const hi = @min(i + w + 1, m);
+            const hi = @min(i +| w +| 1, m);
 
             while (next_add < hi) {
                 while (dq_back > dq_front and b[dq[dq_back - 1]] <= b[next_add]) {
@@ -434,7 +486,7 @@ pub fn lbKeogh(
 
         for (0..len) |i| {
             const lo = if (i >= w) i - w else 0;
-            const hi = @min(i + w + 1, m);
+            const hi = @min(i +| w +| 1, m);
 
             while (next_add < hi) {
                 while (dq_back > dq_front and b[dq[dq_back - 1]] >= b[next_add]) {
