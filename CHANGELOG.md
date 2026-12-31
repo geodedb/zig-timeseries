@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `dtw.constrainedDTWDistance`, the distance of `constrainedDTW` without the path, for the memory of two rows (SONNY-8466).
+## [0.1.23] - 2026-12-24
+
+### Changed
+
+- The DTW functions return `InvalidInput` for non-finite values, for a band below the difference of the lengths and when no finite distance exists (SONNY-8466).
+- `openEndDTW` checks the whole second series for non-finite values, including a tail that the alignment leaves out. It accepts a band below the difference of the lengths when the second series is the longer one (SONNY-8466).
+- Bands and descriptor lengths can be arbitrarily large (SONNY-8466).
 
 ## [0.1.22] - 2026-12-21
 

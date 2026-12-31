@@ -380,3 +380,24 @@ test "parallelBatchDistances: mismatched out_results length -> error.LengthMisma
     );
     try std.testing.expectError(error.LengthMismatch, result);
 }
+
+test "parallelBatchDTW: a refused candidate leaves the others" {
+    const allocator = std.testing.allocator;
+    var pool = try tp.ThreadPool.init(allocator, .{ .max_threads = 2 });
+    defer pool.deinit();
+    const query = [_]f64{ 1, 2, 3, 4 };
+    const short = [_]f64{1};
+    const candidates = [_][]const f64{ &query, &short, &query };
+    for ([_]?*tp.ThreadPool{ null, &pool }) |maybe_pool| {
+        var results: [3]parallel.BatchResult(ts.DtwResult) = undefined;
+        const ok = try parallel.parallelBatchDTW(allocator, maybe_pool, &query, &candidates, &results, .{ .variant = .constrained, .band = 1 }, .{ .chunk_size = 1 });
+        defer for (&results) |*r| switch (r.*) {
+            .ok => |*dr| dr.deinit(allocator),
+            .err => {},
+        };
+        try std.testing.expectEqual(@as(usize, 2), ok);
+        try std.testing.expectEqual(@as(f64, 0), results[0].ok.distance);
+        try std.testing.expectEqual(error.InvalidInput, results[1].err);
+        try std.testing.expectEqual(@as(f64, 0), results[2].ok.distance);
+    }
+}

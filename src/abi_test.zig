@@ -887,3 +887,30 @@ test "ABI: ts_cosine_similarity null b pointer -> error" {
     var result: f64 = undefined;
     try expect(abi.ts_cosine_similarity(&a, null, 3, &result) == -1);
 }
+
+test "ABI: DTW functions refuse a band below the length difference and an overflowing distance" {
+    const long = [_]f64{ 1, 2, 3, 4, 5 };
+    const short = [_]f64{ 1, 2 };
+    const huge = [_]f64{ 1e200, -1e200 };
+    var dist: f64 = undefined;
+    var pi: [10]i32 = undefined;
+    var pj: [10]i32 = undefined;
+    var plen: c_int = undefined;
+    const functions = .{ abi.ts_dtw, abi.ts_dtw_derivative, abi.ts_dtw_open_end };
+    inline for (functions) |f| {
+        try expect(f(&long, 5, &short, 2, 1, &dist, &pi, &pj, &plen, 10) == -1);
+    }
+    try expect(abi.ts_dtw_shape(&long, 5, &short, 2, 1, 3, &dist, &pi, &pj, &plen, 10) == -1);
+    // Only open-end DTW may leave the end of the longer second series.
+    try expect(abi.ts_dtw(&short, 2, &long, 5, 1, &dist, &pi, &pj, &plen, 10) == -1);
+    try expect(abi.ts_dtw_open_end(&short, 2, &long, 5, 1, &dist, &pi, &pj, &plen, 10) == 0);
+    try expectApprox(dist, 0.0, 1e-10);
+
+    try expect(abi.ts_dtw(&huge, 2, &long, 2, 0, &dist, &pi, &pj, &plen, 10) == -1);
+    try expect(abi.ts_dtw_open_end(&huge, 2, &long, 2, 0, &dist, &pi, &pj, &plen, 10) == -1);
+    try expect(abi.ts_dtw_shape(&huge, 2, &long, 2, 0, 3, &dist, &pi, &pj, &plen, 10) == -1);
+    try expect(abi.ts_soft_dtw(&huge, 2, &long, 2, 1, &dist) == -1);
+
+    var lb: f64 = undefined;
+    try expect(abi.ts_lb_keogh(&long, 5, &short, 2, 1, &lb) == 0);
+}

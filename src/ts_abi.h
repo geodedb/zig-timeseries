@@ -48,7 +48,9 @@ int ts_dtw_derivative(
     int *path_len,
     int path_cap);
 
-/* Open-end DTW.
+/* Open-end DTW: the end of b may stay unaligned.
+ * band: as for ts_dtw, but only an a longer than b by more than the band
+ *       is an error.
  * path_cap: maximum number of entries the path_i/path_j buffers can hold.
  * a and b must be non-NULL. */
 int ts_dtw_open_end(
@@ -82,6 +84,7 @@ int ts_soft_dtw(
     double *dist);
 
 /* LB_Keogh lower bound on DTW distance.
+ * band: 0 or less for no constraint; any other value is accepted.
  * Returns 0 on success (result written to *result), -1 on error.
  * a and b must be non-NULL. */
 int ts_lb_keogh(
